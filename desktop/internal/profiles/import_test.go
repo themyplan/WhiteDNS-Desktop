@@ -348,7 +348,7 @@ func TestDnsttJSONVaydnsLinkRoundTrips(t *testing.T) {
 			"type": "vaydns", "domain": "t.example.com", "pubkey": dnsttTestKey,
 		},
 		"backend": map[string]any{"type": "ssh", "user": "mehmet", "password": "secret"},
-		"record_type": "srv", "dnstt_compat": true, "clientid_size": 3,
+		"record_type": "srv", "dnstt_compat": false, "clientid_size": 3,
 		"max_qname_len": 200, "idle_timeout": "90s", "keepalive": 10,
 	})
 	if err != nil {
@@ -360,7 +360,7 @@ func TestDnsttJSONVaydnsLinkRoundTrips(t *testing.T) {
 		t.Fatal(err)
 	}
 	settings := dnsttWireSettings(t, profiles[0])
-	if settings.Transport != "vaydns" || settings.RecordType != "srv" || !settings.DnsttCompat || settings.ClientIdSize != 3 || settings.MaxQnameLen != 200 || settings.IdleTimeoutSeconds != 90 || settings.KeepaliveSeconds != 10 {
+	if settings.Transport != "vaydns" || settings.RecordType != "srv" || settings.DnsttCompat || settings.ClientIdSize != 3 || settings.MaxQnameLen != 200 || settings.IdleTimeoutSeconds != 90 || settings.KeepaliveSeconds != 10 {
 		t.Fatalf("vaydns JSON link wire fields wrong: %+v", settings)
 	}
 	exported, err := ExportConnectionProfile(profiles[0])
