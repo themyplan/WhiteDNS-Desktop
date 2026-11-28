@@ -632,14 +632,24 @@ export interface SoarSettings {
  safeQName:number;maxQName:number;maxAnswer:number;holdMs:number;maxInflight:number;maxPathWindow:number;maxStreams:number;
  streamWindowKiB:number;sendBufferKiB:number;sessionIdleSeconds:number;dialTimeoutSeconds:number;
 }
-// DNSTT settings are minimal on purpose: backend type plus its credentials.
-// Wire values are fixed by the DNSTT wire format (DnsttCompat, TXT records,
-// 8-byte ClientID, 253-byte QNAME) and are not exposed anywhere.
+// DNSTT settings: backend type plus its credentials, and the Stage 2
+// transport/wire fields. Transport "" means DNSTT-compat, like "dnstt".
+// Wire fields are 0/empty for the mode default; the wrapper resolves them
+// to the DNSTT-compat preset (TXT, 8-byte ClientID, 253-byte QNAME, 2m
+// idle, 10s keep-alive) or the VayDNS-native defaults (2-byte ClientID,
+// 101-byte QNAME, 10s idle, 2s keep-alive). SlipStream is not exposed.
 export interface DnsttSettings {
  backendType:string;
  backendUser?:string;
  backendPassword?:string;
  backendPk?:string;
+ transport?:string;
+ dnsttCompat?:boolean;
+ recordType?:string;
+ clientIdSize?:number;
+ maxQnameLen?:number;
+ idleTimeoutSeconds?:number;
+ keepaliveSeconds?:number;
 }
 export interface SubscriptionSource {
  url:string;remoteId:string;allowHttp:boolean;updatedAt:number;intervalHours:number;upload:number;download:number;total:number;expiresAt:number;

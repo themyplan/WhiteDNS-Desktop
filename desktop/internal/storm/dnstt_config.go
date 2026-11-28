@@ -11,8 +11,9 @@ import (
 
 // DNSTT is a separate protocol. MasterDNS encryption and MTU knobs are never
 // translated into DNSTT options; only the common local proxy settings are used.
-// Wire values are fixed in the DNSTT wrapper (DnsttCompat=true, TXT records,
-// 8-byte ClientID, 253-byte QNAME); no VayDNS/SlipStream option exists here.
+// Wire values come from the profile's transport mode (DnsttSettings): an
+// empty transport means DNSTT-compat, the compat preset from Dnstt/main.go.
+// No VayDNS/SlipStream option exists beyond the vaydns transport here.
 func renderDnsttConfig(connection model.ConnectionProfile, runtime model.SettingsProfile) (string, error) {
 	if err := model.ValidateDnsttProfile(connection); err != nil {
 		return "", err
@@ -20,6 +21,9 @@ func renderDnsttConfig(connection model.ConnectionProfile, runtime model.Setting
 	settings := model.DefaultDnsttSettings()
 	if connection.DnsttSettings != nil {
 		settings = *connection.DnsttSettings
+	}
+	if settings.Transport == "" {
+		settings.Transport = "dnstt"
 	}
 	host := runtime.ListenIP
 	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
@@ -39,6 +43,13 @@ func renderDnsttConfig(connection model.ConnectionProfile, runtime model.Setting
 		Password           string   `json:"password"`
 		SystemResolvers    []string `json:"system_resolvers"`
 		DialTimeoutSeconds int      `json:"dial_timeout_seconds"`
+		Transport          string   `json:"transport"`
+		DnsttCompat        bool     `json:"dnstt_compat"`
+		RecordType         string   `json:"record_type"`
+		ClientIDSize       int      `json:"clientid_size"`
+		MaxQnameLen        int      `json:"max_qname_len"`
+		IdleTimeoutSeconds int      `json:"idle_timeout_seconds"`
+		KeepaliveSeconds   int      `json:"keepalive_seconds"`
 	}{
 		Zone:               connection.Domain,
 		Pubkey:             connection.EncryptionKey,
@@ -47,6 +58,13 @@ func renderDnsttConfig(connection model.ConnectionProfile, runtime model.Setting
 		Password:           runtime.SOCKSPassword,
 		SystemResolvers:    connection.BootstrapResolvers,
 		DialTimeoutSeconds: 90,
+		Transport:          settings.Transport,
+		DnsttCompat:        settings.DnsttCompat,
+		RecordType:         settings.RecordType,
+		ClientIDSize:       settings.ClientIdSize,
+		MaxQnameLen:        settings.MaxQnameLen,
+		IdleTimeoutSeconds: settings.IdleTimeoutSeconds,
+		KeepaliveSeconds:   settings.KeepaliveSeconds,
 	}
 	cfg.Backend.Type = settings.BackendType
 	cfg.Backend.User = settings.BackendUser

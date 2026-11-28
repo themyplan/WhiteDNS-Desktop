@@ -3493,7 +3493,7 @@ function ConnectionsPage({
                         <div className="flex min-w-0 items-center gap-2">
                           <span className="truncate font-medium">{profile.name || "Connection"}</span>
                           <Badge variant="secondary" className="shrink-0 text-[10px] px-1.5">
-                            {importTypeLabel(profile.importType)}
+                            {profile.importType === "dnstt" && profile.dnsttSettings?.transport === "vaydns" ? "VayDNS" : importTypeLabel(profile.importType)}
                           </Badge>
                           <Badge variant="outline" className="shrink-0 text-[10px] px-1.5">
                             {profile.importType === "soar" ? "ChaCha20-Poly1305" : profile.importType === "dnstt" ? "Noise NK" : encryptionMethodLabel(profile.encryptionMethod)}
@@ -3558,7 +3558,7 @@ function ConnectionsPage({
         <DialogContent className="max-h-[calc(100svh-2rem)] grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden sm:max-w-4xl">
           <DialogHeader>
             <DialogTitle>{draft.id ? draft.name : "New connection"}</DialogTitle>
-            <DialogDescription>{draft.importType === "soar" ? "Lantern Soar DNS tunnel" : draft.importType === "dnstt" ? "DNSTT DNS tunnel (VayDNS, DNSTT-compat)" : "DNS tunnel connection"}</DialogDescription>
+            <DialogDescription>{draft.importType === "soar" ? "Lantern Soar DNS tunnel" : draft.importType === "dnstt" ? (draft.dnsttSettings?.transport === "vaydns" ? "VayDNS DNS tunnel (VayDNS native)" : "DNSTT DNS tunnel (VayDNS, DNSTT-compat)") : "DNS tunnel connection"}</DialogDescription>
           </DialogHeader>
           <div className="min-h-0 overflow-y-auto pr-1">
             <FieldGroup className="grid gap-4 md:grid-cols-2">

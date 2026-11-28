@@ -8,7 +8,9 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 
 	"whitedns-desktop/internal/model"
 )
@@ -144,14 +146,18 @@ func IsExportableConnectionProfile(profile model.ConnectionProfile) bool {
 	return len(model.ConnectionDomains(profile)) > 0 && strings.TrimSpace(profile.EncryptionKey) != ""
 }
 
-// dnst:// link, dnst-url-spec v1.0. Two forms are supported in Stage 1:
+// dnst:// link, dnst-url-spec v1.0. Two forms are supported in Stage 2:
 //
-//	Human: dnst://<domain>/dnstt/<backend>?pubkey=<64-hex>&user=..&password=..#tag
-//	JSON:   dnst://<base64url JSON {tag, transport:{type:"dnstt",domain,pubkey}, backend:{type,user,password,pk}}>
+//	Human: dnst://<domain>/dnstt|vaydns/<backend>?pubkey=<64-hex>&record-type=..&dnstt-compat=..&clientid-size=..&max-qname-len=..&idle-timeout=..&keepalive=..#tag
+//	JSON:   dnst://<base64url JSON {tag, transport:{type:"dnstt"|"vaydns",domain,pubkey}, backend:{type,user,password,pk}, record_type, dnstt_compat, clientid_size, max_qname_len, idle_timeout, keepalive}>
 //
-// Transport must be exactly "dnstt" and backend "socks" or "ssh". VayDNS,
-// SlipStream, MasterDNS transports and shadowsocks/custom backends are
-// rejected: they are not part of Stage 1.
+// Transport is "dnstt" (DNSTT-compat, the default) or "vaydns"
+// (VayDNS-native). SlipStream and MasterDNS transports and
+// shadowsocks/custom backends are rejected: they are not part of Stage 2.
+// On a /dnstt/ link the wire parameters are ignored, except a non-txt
+// record-type, which is rejected. Durations (idle-timeout, keepalive) are
+// Go duration strings ("90s", "2m"); idle_timeout/keepalive in the JSON
+// form accept a duration string or a plain number of seconds.
 func parseDnsttLink(link, resolverProfileID string) (model.ConnectionProfile, error) {
 	rest := link
 	if idx := strings.Index(strings.ToLower(rest), "dnst://"); idx >= 0 {
@@ -175,21 +181,22 @@ func parseDnsttLink(link, resolverProfileID string) (model.ConnectionProfile, er
 	}
 	parts := strings.Split(rest, "/")
 	if len(parts) != 3 || parts[0] == "" {
-		return model.ConnectionProfile{}, fmt.Errorf("invalid dnst:// link: expected dnst://<domain>/dnstt/<backend>?pubkey=<64-hex>#tag")
+		return model.ConnectionProfile{}, fmt.Errorf("invalid dnst:// link: expected dnst://<domain>/dnstt|vaydns/<backend>?pubkey=<64-hex>#tag")
 	}
 	domain := strings.ToLower(strings.TrimSpace(parts[0]))
-	switch transport := strings.ToLower(parts[1]); transport {
-	case "dnstt":
-	case "vaydns", "slipstream", "masterdns":
-		return model.ConnectionProfile{}, fmt.Errorf("DNSTT transport %q is not available in this build; only dnstt is supported", transport)
+	transport := strings.ToLower(parts[1])
+	switch transport {
+	case "dnstt", "vaydns":
+	case "slipstream", "masterdns":
+		return model.ConnectionProfile{}, fmt.Errorf("DNSTT transport %q is not available in this build; only dnstt and vaydns are supported", transport)
 	default:
-		return model.ConnectionProfile{}, fmt.Errorf("unsupported DNSTT transport %q; expected dnstt", transport)
+		return model.ConnectionProfile{}, fmt.Errorf("unsupported DNSTT transport %q; expected dnstt or vaydns", transport)
 	}
 	backendType := strings.ToLower(parts[2])
 	switch backendType {
 	case "socks", "ssh":
 	case "shadowsocks", "custom":
-		return model.ConnectionProfile{}, fmt.Errorf("DNSTT backend %q is not available in Stage 1; only socks and ssh are supported", backendType)
+		return model.ConnectionProfile{}, fmt.Errorf("DNSTT backend %q is not available in Stage 2; only socks and ssh are supported", backendType)
 	default:
 		return model.ConnectionProfile{}, fmt.Errorf("unsupported DNSTT backend %q; expected socks or ssh", backendType)
 	}
@@ -197,7 +204,87 @@ func parseDnsttLink(link, resolverProfileID string) (model.ConnectionProfile, er
 	if err != nil {
 		return model.ConnectionProfile{}, fmt.Errorf("invalid dnst:// link query")
 	}
-	return buildDnsttProfile(domain, query.Get("pubkey"), backendType, query.Get("user"), query.Get("password"), query.Get("pk"), tag, resolverProfileID)
+	wire, err := parseDnsttHumanWire(query)
+	if err != nil {
+		return model.ConnectionProfile{}, err
+	}
+	return buildDnsttProfile(domain, query.Get("pubkey"), backendType, query.Get("user"), query.Get("password"), query.Get("pk"), tag, resolverProfileID, transport, wire)
+}
+
+// parseDnsttHumanWire reads the wire parameters of a human-form dnst://
+// link. max-qname-len is an extra parameter beyond the spec list so a
+// profile with a tuned QNAME length survives a link round-trip.
+func parseDnsttHumanWire(query url.Values) (model.DnsttSettings, error) {
+	var wire model.DnsttSettings
+	wire.RecordType = strings.ToLower(strings.TrimSpace(query.Get("record-type")))
+	if raw := strings.TrimSpace(query.Get("dnstt-compat")); raw != "" {
+		value, err := strconv.ParseBool(raw)
+		if err != nil {
+			return wire, fmt.Errorf("invalid dnst:// dnstt-compat value %q", raw)
+		}
+		wire.DnsttCompat = value
+	}
+	if raw := strings.TrimSpace(query.Get("clientid-size")); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil {
+			return wire, fmt.Errorf("invalid dnst:// clientid-size value %q", raw)
+		}
+		wire.ClientIdSize = value
+	}
+	if raw := strings.TrimSpace(query.Get("max-qname-len")); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil {
+			return wire, fmt.Errorf("invalid dnst:// max-qname-len value %q", raw)
+		}
+		wire.MaxQnameLen = value
+	}
+	for _, field := range []struct {
+		name string
+		set  func(int)
+	}{
+		{"idle-timeout", func(v int) { wire.IdleTimeoutSeconds = v }},
+		{"keepalive", func(v int) { wire.KeepaliveSeconds = v }},
+	} {
+		if raw := strings.TrimSpace(query.Get(field.name)); raw != "" {
+			value, err := parseDnsttDuration(raw, field.name)
+			if err != nil {
+				return wire, err
+			}
+			field.set(value)
+		}
+	}
+	return wire, nil
+}
+
+// parseDnsttDuration parses a Go duration string ("90s", "2m") into whole
+// seconds; sub-second and negative values are rejected.
+func parseDnsttDuration(raw, name string) (int, error) {
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("invalid dnst:// %s value %q", name, raw)
+	}
+	seconds := int(d.Seconds())
+	if time.Duration(seconds)*time.Second != d {
+		return 0, fmt.Errorf("dnst:// %s value %q must be whole seconds", name, raw)
+	}
+	return seconds, nil
+}
+
+// parseDnsttJSONDuration accepts a JSON duration string ("90s") or a plain
+// number of seconds for the JSON form's idle_timeout / keepalive fields.
+func parseDnsttJSONDuration(raw json.RawMessage, name string) (int, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, nil
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return parseDnsttDuration(text, name)
+	}
+	var seconds int
+	if err := json.Unmarshal(raw, &seconds); err != nil || seconds < 0 {
+		return 0, fmt.Errorf("invalid dnst:// %s value %s", name, string(raw))
+	}
+	return seconds, nil
 }
 
 type dnsttJSONLink struct {
@@ -213,6 +300,14 @@ type dnsttJSONLink struct {
 		Password string `json:"password"`
 		PK       string `json:"pk"`
 	} `json:"backend"`
+	// Wire fields (Stage 2). IdleTimeout/Keepalive are a duration string
+	// ("90s") or a plain number of seconds; see parseDnsttJSONDuration.
+	RecordType  string          `json:"record_type,omitempty"`
+	DnsttCompat bool            `json:"dnstt_compat,omitempty"`
+	ClientIDSize int            `json:"clientid_size,omitempty"`
+	MaxQnameLen int            `json:"max_qname_len,omitempty"`
+	IdleTimeout json.RawMessage `json:"idle_timeout,omitempty"`
+	Keepalive   json.RawMessage `json:"keepalive,omitempty"`
 }
 
 func parseDnsttJSONLink(rest, resolverProfileID string) (model.ConnectionProfile, bool, error) {
@@ -227,31 +322,45 @@ func parseDnsttJSONLink(rest, resolverProfileID string) (model.ConnectionProfile
 	if payload.Transport.Type == "" && payload.Transport.Domain == "" {
 		return model.ConnectionProfile{}, false, nil
 	}
-	switch transport := strings.ToLower(strings.TrimSpace(payload.Transport.Type)); transport {
-	case "dnstt":
-	case "vaydns", "slipstream", "masterdns":
-		return model.ConnectionProfile{}, true, fmt.Errorf("DNSTT transport %q is not available in this build; only dnstt is supported", transport)
+	transport := strings.ToLower(strings.TrimSpace(payload.Transport.Type))
+	switch transport {
+	case "dnstt", "vaydns":
+	case "slipstream", "masterdns":
+		return model.ConnectionProfile{}, true, fmt.Errorf("DNSTT transport %q is not available in this build; only dnstt and vaydns are supported", transport)
 	default:
-		return model.ConnectionProfile{}, true, fmt.Errorf("unsupported DNSTT transport %q; expected dnstt", transport)
+		return model.ConnectionProfile{}, true, fmt.Errorf("unsupported DNSTT transport %q; expected dnstt or vaydns", transport)
 	}
 	backendType := strings.ToLower(strings.TrimSpace(payload.Backend.Type))
 	switch backendType {
 	case "socks", "ssh":
 	case "shadowsocks", "custom":
-		return model.ConnectionProfile{}, true, fmt.Errorf("DNSTT backend %q is not available in Stage 1; only socks and ssh are supported", backendType)
+		return model.ConnectionProfile{}, true, fmt.Errorf("DNSTT backend %q is not available in Stage 2; only socks and ssh are supported", backendType)
 	default:
 		return model.ConnectionProfile{}, true, fmt.Errorf("unsupported DNSTT backend %q; expected socks or ssh", backendType)
+	}
+	wire := model.DnsttSettings{
+		RecordType:   strings.ToLower(strings.TrimSpace(payload.RecordType)),
+		DnsttCompat:  payload.DnsttCompat,
+		ClientIdSize: payload.ClientIDSize,
+		MaxQnameLen:  payload.MaxQnameLen,
+	}
+	var err error
+	if wire.IdleTimeoutSeconds, err = parseDnsttJSONDuration(payload.IdleTimeout, "idle_timeout"); err != nil {
+		return model.ConnectionProfile{}, true, err
+	}
+	if wire.KeepaliveSeconds, err = parseDnsttJSONDuration(payload.Keepalive, "keepalive"); err != nil {
+		return model.ConnectionProfile{}, true, err
 	}
 	profile, err := buildDnsttProfile(
 		strings.ToLower(strings.TrimSpace(payload.Transport.Domain)),
 		payload.Transport.Pubkey, backendType,
 		payload.Backend.User, payload.Backend.Password, payload.Backend.PK,
-		payload.Tag, resolverProfileID,
+		payload.Tag, resolverProfileID, transport, wire,
 	)
 	return profile, true, err
 }
 
-func buildDnsttProfile(domain, pubkeyHex, backendType, user, password, pk, tag, resolverProfileID string) (model.ConnectionProfile, error) {
+func buildDnsttProfile(domain, pubkeyHex, backendType, user, password, pk, tag, resolverProfileID, transport string, wire model.DnsttSettings) (model.ConnectionProfile, error) {
 	pubkeyHex = strings.TrimSpace(pubkeyHex)
 	key, err := hex.DecodeString(pubkeyHex)
 	if err != nil || len(key) != 32 {
@@ -260,6 +369,23 @@ func buildDnsttProfile(domain, pubkeyHex, backendType, user, password, pk, tag, 
 	if tag == "" {
 		tag = domain
 	}
+	if transport == "" {
+		transport = "dnstt"
+	}
+	if transport == "dnstt" {
+		// A /dnstt/ link is DNSTT-compat by definition: wire tuning is
+		// ignored, except a non-txt record type, which is rejected.
+		if wire.RecordType != "" && wire.RecordType != "txt" {
+			return model.ConnectionProfile{}, fmt.Errorf("DNSTT-compat links only support txt records")
+		}
+		wire = model.DnsttSettings{}
+	}
+	settings := wire
+	settings.Transport = transport
+	settings.BackendType = backendType
+	settings.BackendUser = user
+	settings.BackendPassword = password
+	settings.BackendPK = pk
 	profile := model.ConnectionProfile{
 		Name:               strings.TrimSpace(tag),
 		ImportType:         model.ImportTypeDnstt,
@@ -269,12 +395,7 @@ func buildDnsttProfile(domain, pubkeyHex, backendType, user, password, pk, tag, 
 		EncryptionMethod:   0,
 		ResolverProfileID:  strings.TrimSpace(resolverProfileID),
 		BootstrapResolvers: []string{"1.1.1.1"},
-		DnsttSettings: &model.DnsttSettings{
-			BackendType:     backendType,
-			BackendUser:     user,
-			BackendPassword: password,
-			BackendPK:       pk,
-		},
+		DnsttSettings:      &settings,
 	}
 	if err := model.ValidateDnsttProfile(profile); err != nil {
 		return model.ConnectionProfile{}, err
@@ -295,17 +416,64 @@ func exportDnsttProfile(profile model.ConnectionProfile) (string, error) {
 	if name == "" {
 		name = domains[0]
 	}
+	transport := "dnstt"
+	if settings.Transport == "vaydns" {
+		transport = "vaydns"
+	}
+	// Wire parameters are written only for vaydns links, and only when
+	// non-default: a /dnstt/ link is DNSTT-compat by definition, and its
+	// wire parameters would be ignored on import.
+	writeWireQuery := func(b *strings.Builder) {
+		if transport != "vaydns" {
+			return
+		}
+		if settings.RecordType != "" && settings.RecordType != "txt" {
+			b.WriteString("&record-type=")
+			b.WriteString(url.QueryEscape(settings.RecordType))
+		}
+		if settings.DnsttCompat {
+			b.WriteString("&dnstt-compat=true")
+		}
+		if settings.ClientIdSize != 0 {
+			b.WriteString("&clientid-size=")
+			b.WriteString(strconv.Itoa(settings.ClientIdSize))
+		}
+		if settings.MaxQnameLen != 0 {
+			b.WriteString("&max-qname-len=")
+			b.WriteString(strconv.Itoa(settings.MaxQnameLen))
+		}
+		if settings.IdleTimeoutSeconds != 0 {
+			b.WriteString("&idle-timeout=")
+			b.WriteString(url.QueryEscape((time.Duration(settings.IdleTimeoutSeconds) * time.Second).String()))
+		}
+		if settings.KeepaliveSeconds != 0 {
+			b.WriteString("&keepalive=")
+			b.WriteString(url.QueryEscape((time.Duration(settings.KeepaliveSeconds) * time.Second).String()))
+		}
+	}
 	// A private key has no slot in the human form, so profiles that carry
 	// one are exported as base64url JSON instead.
 	if settings.BackendPK != "" {
 		payload := dnsttJSONLink{Tag: name}
-		payload.Transport.Type = "dnstt"
+		payload.Transport.Type = transport
 		payload.Transport.Domain = domains[0]
 		payload.Transport.Pubkey = strings.TrimSpace(profile.EncryptionKey)
 		payload.Backend.Type = settings.BackendType
 		payload.Backend.User = settings.BackendUser
 		payload.Backend.Password = settings.BackendPassword
 		payload.Backend.PK = settings.BackendPK
+		if transport == "vaydns" {
+			payload.RecordType = settings.RecordType
+			payload.DnsttCompat = settings.DnsttCompat
+			payload.ClientIDSize = settings.ClientIdSize
+			payload.MaxQnameLen = settings.MaxQnameLen
+			if settings.IdleTimeoutSeconds != 0 {
+				payload.IdleTimeout, _ = json.Marshal((time.Duration(settings.IdleTimeoutSeconds) * time.Second).String())
+			}
+			if settings.KeepaliveSeconds != 0 {
+				payload.Keepalive, _ = json.Marshal((time.Duration(settings.KeepaliveSeconds) * time.Second).String())
+			}
+		}
 		raw, err := json.Marshal(payload)
 		if err != nil {
 			return "", err
@@ -315,7 +483,9 @@ func exportDnsttProfile(profile model.ConnectionProfile) (string, error) {
 	var b strings.Builder
 	b.WriteString("dnst://")
 	b.WriteString(domains[0])
-	b.WriteString("/dnstt/")
+	b.WriteString("/")
+	b.WriteString(transport)
+	b.WriteString("/")
 	b.WriteString(settings.BackendType)
 	b.WriteString("?pubkey=")
 	b.WriteString(strings.TrimSpace(profile.EncryptionKey))
@@ -327,6 +497,7 @@ func exportDnsttProfile(profile model.ConnectionProfile) (string, error) {
 		b.WriteString("&password=")
 		b.WriteString(url.QueryEscape(settings.BackendPassword))
 	}
+	writeWireQuery(&b)
 	b.WriteString("#")
 	b.WriteString(url.PathEscape(name))
 	return b.String(), nil

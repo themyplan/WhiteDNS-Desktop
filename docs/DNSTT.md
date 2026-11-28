@@ -1,4 +1,4 @@
-# DNSTT (Stage 1)
+# DNSTT (Stage 2)
 
 DNSTT carries TCP inside DNS queries and answers. The client sends queries
 for names under a domain you control, through public DNS resolvers, and the
@@ -6,7 +6,9 @@ DNSTT server answers them. Traffic runs over KCP for reliability, Noise for
 encryption, and smux so many connections share one tunnel. TCP only; UDP is
 not supported.
 
-This is Stage 1 only. It adds DNSTT as a fourth desktop engine next to
+This is Stage 2. It adds the VayDNS-native transport mode to the DNSTT
+engine from Stage 1, reusing the same wrapper, library, import type and
+profile key. Stage 1 added DNSTT as a fourth desktop engine next to
 MasterDNS, CottenDNS and Soar, mirroring how Soar was added in 1.3.1.
 
 ## Choice
@@ -14,9 +16,11 @@ MasterDNS, CottenDNS and Soar, mirroring how Soar was added in 1.3.1.
 The original `dnstt` is deprecated and binaries-only, so it is not used.
 The implementation uses the **VayDNS client library**
 (`github.com/net2share/vaydns` v0.2.8, commit
-`a0ff70110d5e96686ab8f4c8e1c44cd09be07a75`) in **DNSTT-compat mode**
-(`DnsttCompat=true`), which speaks the original dnstt wire format and can
-talk to original DNSTT servers. Pin: `vendor/dnstt.json`. License: CC0-1.0,
+`a0ff70110d5e96686ab8f4c8e1c44cd09be07a75`) in two modes: **DNSTT-compat**
+(`DnsttCompat=true`, the default), which speaks the original dnstt wire
+format and can talk to original DNSTT servers, and **VayDNS-native**
+(`DnsttCompat=false`), which speaks the VayDNS wire format and needs a
+VayDNS server. Pin: `vendor/dnstt.json`. License: CC0-1.0,
 in `Dnstt/COPYING`, distributed as `licenses/DNSTT-LICENSE.txt`.
 
 The wrapper lives in `Dnstt/main.go` (module `whitedns-dnstt`, Go 1.25).
@@ -26,20 +30,66 @@ CI (`dnstt-client-target`).
 
 ## What is exposed — and what is NOT (gating)
 
-Stage 1 exposes exactly one transport and two backends:
+Stage 2 exposes two transports and two backends:
 
-- Transport: `dnstt` only. VayDNS-native mode, SlipStream and `masterdns`
-  transports are rejected at import with a clear error.
+- Transport: `dnstt` (DNSTT-compat, the default) or `vaydns`
+  (VayDNS-native). SlipStream and `masterdns` transports are rejected at
+  import with a clear error.
 - Backend: `socks` or `ssh` only. No shadowsocks backend, no custom backend.
-- Wire values are fixed in the wrapper and appear nowhere else — no
-  record-type, ClientID-size, QNAME, certificate or congestion controls in
-  the config, the profile, or the UI:
-  `DnsttCompat=true`, `RecordType="txt"`, `ClientIDSize=8`,
-  `MaxQnameLen=253`, `IdleTimeout=2m`, `KeepAlive=10s`, `MaxStreams=128`.
+- Wire values come from the profile's transport mode (see
+  "VayDNS-native mode" below). There are no max_num_labels, RPS,
+  certificate or congestion controls in the config, the profile, or the UI.
+  `MaxStreams` stays fixed at 128.
 - The DNSTT server forwards each tunnel stream to the one service it is
   set up for, usually a SOCKS5 proxy or an SSH server. The client speaks
   that protocol over the tunnel stream (SOCKS5 via `golang.org/x/net/proxy`,
   SSH via `golang.org/x/crypto/ssh` with `InsecureIgnoreHostKey`).
+
+## VayDNS-native mode
+
+`vaydns` is the same wrapper and library with `DnsttCompat` off. The wire
+values are tunable per profile; `0` / empty means the mode default:
+
+| Field | DNSTT-compat (`dnstt`) | VayDNS-native (`vaydns`) |
+|---|---|---|
+| `DnsttCompat` | `true` | `false` (or `true` if `dnstt_compat` is set) |
+| `RecordType` | `txt` only | `txt`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv` |
+| `ClientIDSize` | `8` (only `0` or `8` accepted) | `2` (1–8) |
+| `MaxQnameLen` | `253` (64–253) | `101` (64–253) |
+| `IdleTimeout` | `2m` (10–300s) | `10s` (10–300s) |
+| `KeepAlive` | `10s` (1–60s) | `2s` (1–60s) |
+
+Keep-alive must be shorter than the idle timeout when both are set. The
+`null` and `caa` record types exist in the wire spec but are **not**
+accepted: this build cannot emit them, so a server that only answers `null`
+or `caa` records cannot be used.
+
+**Both sides must match mode.** A client in one mode and a server in the
+other never complete the handshake, and the failure is silent: the helper
+just keeps probing the backend and never prints `DNSTT_READY`. If a native
+profile never connects, check the server's mode first — nothing in the log
+says "wrong mode".
+
+The `dnstt_compat=true` form is a native profile that still speaks the
+original wire format: transport `vaydns` with `dnstt_compat` set forces
+`DnsttCompat=true`, so the effective wire is the compat preset (TXT, 8-byte
+ClientID, 253-byte QNAME, 2m idle, 10s keep-alive) while the profile keeps
+its `vaydns` transport. It exists for servers that are configured as
+VayDNS but answer the original format.
+
+Link examples (public keys below are synthetic example values):
+
+```
+dnst://t.example.com/vaydns/socks?pubkey=abababababababababababababababababababababababababababababababab&record-type=cname&clientid-size=4&max-qname-len=120&idle-timeout=2m&keepalive=5s#My VayDNS
+dnst://t.example.com/vaydns/socks?pubkey=abababababababababababababababababababababababababababababababab&dnstt-compat=true#My VayDNS compat
+```
+
+The human form's durations are Go duration strings (`90s`, `2m`). The
+base64-JSON form carries the same fields as `record_type`, `dnstt_compat`,
+`clientid_size`, `max_qname_len`, `idle_timeout`, `keepalive` (duration
+string or plain seconds). Wire parameters are written on export only when
+non-default. On a `/dnstt/` link the wire parameters are ignored, except a
+non-`txt` record type, which is rejected.
 
 ## dnst:// links
 
@@ -49,7 +99,7 @@ Spec: `dnst-url-spec` v1.0. Both forms are supported; both are parsed by
 Human form:
 
 ```
-dnst://<domain>/dnstt/<backend>?pubkey=<64-hex>&user=..&password=..#tag
+dnst://<domain>/dnstt|vaydns/<backend>?pubkey=<64-hex>&user=..&password=..#tag
 ```
 
 Examples (the public keys below are synthetic example values):
@@ -62,7 +112,7 @@ dnst://t.example.com/dnstt/ssh?pubkey=ababababababababababababababababababababab
 Base64-JSON form:
 
 ```
-dnst://<base64url JSON {"tag", "transport":{"type":"dnstt","domain","pubkey"}, "backend":{"type","user","password","pk"}}>
+dnst://<base64url JSON {"tag", "transport":{"type":"dnstt"|"vaydns","domain","pubkey"}, "backend":{"type","user","password","pk"}, "record_type","dnstt_compat","clientid_size","max_qname_len","idle_timeout","keepalive"}>
 ```
 
 Example (same SSH profile as above, password authentication):
@@ -85,7 +135,12 @@ always exported in the JSON form, because the human form has no slot for it.
   Curve25519). Soar uses a base64 Ed25519 key instead — do not confuse them.
 - `encryptionMethod`: always `0`.
 - `dnsttSettings`: backend type (`socks` or `ssh`) plus backend credentials
-  (SOCKS user/password, or SSH user plus password and/or private key).
+  (SOCKS user/password, or SSH user plus password and/or private key), and
+  the transport mode: `transport` (`dnstt` or `vaydns`, empty means
+  `dnstt`), `dnsttCompat`, `recordType`, `clientIdSize`, `maxQnameLen`,
+  `idleTimeoutSeconds`, `keepaliveSeconds` (`0`/empty = mode default; see
+  the table above). Stored Stage 1 profiles have none of the new keys and
+  keep working as DNSTT-compat; no storage migration.
 - `bootstrapResolvers`: default `["1.1.1.1"]`; a managed resolver profile is
   attached on import, like Soar.
 - Settings preset: `settings-dnstt-preset`, "DNSTT proxy" (JSON only — TOML
@@ -110,10 +165,13 @@ always exported in the JSON form, because the human form has no slot for it.
   Each resolver is probed with the backend check.
 - Parallel preset tests do not apply to DNSTT (same rejection as Soar).
 
-## Stage 2 on-ramp
+## Regression guard
 
-VayDNS builds on top of this same wrapper and library by flipping
-`DnsttCompat` off and exposing the mode — not in this stage. When that
-happens, the fixed values in `Dnstt/main.go` become the DNSTT-compat
-preset, and the import parser's transport/backend rejections are the place
-where the new modes are gated in.
+A Stage 1 profile (no transport or wire fields) must render the exact
+DNSTT-compat preset. The guard lives in two places:
+`TestStage1ConfigDefaultsToCompatPreset` in `Dnstt/main_test.go` (a Stage 1
+wrapper config resolves to `DnsttCompat=true`, TXT, 8-byte ClientID,
+253-byte QNAME, 2m idle, 10s keep-alive) and
+`TestStage1ProfileRendersCompatPreset` in
+`desktop/internal/storm/dnstt_config_test.go` (the desktop renders
+transport `dnstt` with every wire field at its zero/default).

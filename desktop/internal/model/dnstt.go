@@ -8,23 +8,89 @@ import (
 	"strings"
 )
 
-// DnsttSettings is deliberately minimal: only the backend type and its
-// credentials are profile-level. All wire values are fixed in the DNSTT
-// wrapper (DnsttCompat=true, TXT records, 8-byte ClientID, 253-byte QNAME)
-// and there are no tunable wire fields here, in the config, or in the UI.
+// DnsttSettings carries the backend type and its credentials plus the
+// Stage 2 transport/wire fields. Transport "" (stored Stage 1 profiles
+// have no transport key) means DNSTT-compat, the same as "dnstt". Wire
+// fields are 0/empty for the mode default; explicit values override it.
+// The dnstt* preset in Dnstt/main.go is the DNSTT-compat default.
 type DnsttSettings struct {
 	BackendType     string `json:"backendType"`
 	BackendUser     string `json:"backendUser,omitempty"`
 	BackendPassword string `json:"backendPassword,omitempty"`
 	// BackendPK is the SSH private key as base64url-encoded PEM bytes.
 	BackendPK string `json:"backendPk,omitempty"`
+	// Transport is "" (DNSTT-compat), "dnstt" or "vaydns" (VayDNS-native).
+	Transport string `json:"transport,omitempty"`
+	// DnsttCompat forces DNSTT-compat wire format even in vaydns mode.
+	DnsttCompat bool `json:"dnsttCompat,omitempty"`
+	// RecordType is "" (= "txt") or a record type; see Validate().
+	RecordType string `json:"recordType,omitempty"`
+	// ClientIdSize, MaxQnameLen, IdleTimeoutSeconds and KeepaliveSeconds
+	// are 0 for the mode default, otherwise an explicit value.
+	ClientIdSize       int `json:"clientIdSize,omitempty"`
+	MaxQnameLen        int `json:"maxQnameLen,omitempty"`
+	IdleTimeoutSeconds int `json:"idleTimeoutSeconds,omitempty"`
+	KeepaliveSeconds   int `json:"keepaliveSeconds,omitempty"`
 }
 
 func DefaultDnsttSettings() DnsttSettings {
-	return DnsttSettings{BackendType: "socks"}
+	return DnsttSettings{BackendType: "socks", Transport: "dnstt"}
+}
+
+// effectiveTransport treats an empty transport as DNSTT-compat, so stored
+// Stage 1 profiles (no transport key) keep validating as DNSTT-compat.
+func (s DnsttSettings) effectiveTransport() string {
+	if s.Transport == "" {
+		return "dnstt"
+	}
+	return s.Transport
+}
+
+// effectiveCompat is true for DNSTT-compat mode and for native mode with
+// DnsttCompat set. Wire validation keys on it, not on the transport name:
+// vaydns + dnstt_compat=true is compat wire format, so non-txt record
+// types and non-8-byte client IDs must be rejected there too.
+func (s DnsttSettings) effectiveCompat() bool {
+	return s.effectiveTransport() == "dnstt" || s.DnsttCompat
+}
+
+// VayDNS-native record types from the dnstt-url-spec set. "null" and "caa"
+// exist in the wire spec but are not accepted: this build cannot emit them.
+var vaydnsRecordTypes = map[string]bool{
+	"txt": true, "cname": true, "a": true, "aaaa": true,
+	"mx": true, "ns": true, "srv": true,
 }
 
 func (s DnsttSettings) Validate() error {
+	switch s.effectiveTransport() {
+	case "dnstt", "vaydns":
+	default:
+		return errors.New("DNSTT transport must be dnstt or vaydns")
+	}
+	if s.effectiveCompat() {
+		if s.RecordType != "" && s.RecordType != "txt" {
+			return errors.New("DNSTT-compat mode only supports txt records")
+		}
+		if s.ClientIdSize != 0 && s.ClientIdSize != 8 {
+			return errors.New("DNSTT-compat mode requires an 8-byte client ID")
+		}
+	} else if s.RecordType != "" && !vaydnsRecordTypes[s.RecordType] {
+		return errors.New("VayDNS record type must be txt, cname, a, aaaa, mx, ns or srv")
+	} else if s.ClientIdSize != 0 && (s.ClientIdSize < 1 || s.ClientIdSize > 8) {
+		return errors.New("VayDNS client ID size must be between 1 and 8 bytes")
+	}
+	if s.MaxQnameLen != 0 && (s.MaxQnameLen < 64 || s.MaxQnameLen > 253) {
+		return errors.New("max QNAME length must be between 64 and 253")
+	}
+	if s.IdleTimeoutSeconds != 0 && (s.IdleTimeoutSeconds < 10 || s.IdleTimeoutSeconds > 300) {
+		return errors.New("idle timeout must be between 10 and 300 seconds")
+	}
+	if s.KeepaliveSeconds != 0 && (s.KeepaliveSeconds < 1 || s.KeepaliveSeconds > 60) {
+		return errors.New("keep-alive must be between 1 and 60 seconds")
+	}
+	if s.IdleTimeoutSeconds != 0 && s.KeepaliveSeconds != 0 && s.KeepaliveSeconds >= s.IdleTimeoutSeconds {
+		return errors.New("keep-alive must be shorter than the idle timeout")
+	}
 	switch s.BackendType {
 	case "socks":
 		if (s.BackendUser == "") != (s.BackendPassword == "") || len(s.BackendUser) > 255 || len(s.BackendPassword) > 255 {

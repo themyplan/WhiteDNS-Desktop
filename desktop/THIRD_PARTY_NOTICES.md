@@ -25,7 +25,7 @@ Bundled discovery and range sampling remain disabled by default.
 
 The DNSTT engine uses the VayDNS client library, github.com/net2share/vaydns
 v0.2.8 (commit a0ff70110d5e96686ab8f4c8e1c44cd09be07a75), in DNSTT-compat mode
-only. VayDNS is distributed under the CC0-1.0 license; its license text is
+(default) and VayDNS-native mode. SlipStream is not exposed. VayDNS is distributed under the CC0-1.0 license; its license text is
 included in DNSTT-LICENSE.txt. Source: https://github.com/net2share/vaydns/tree/v0.2.8
 
 # Third-party data

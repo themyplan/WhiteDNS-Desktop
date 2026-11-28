@@ -268,3 +268,119 @@ func modelConnectionProfile(name, domain, key string, method int) model.Connecti
 		EncryptionMethod: method,
 	}
 }
+
+const dnsttTestKey = "abababababababababababababababababababababababababababababababab"
+
+func dnsttWireSettings(t *testing.T, profile model.ConnectionProfile) model.DnsttSettings {
+	t.Helper()
+	if profile.DnsttSettings == nil {
+		t.Fatal("profile has no DNSTT settings")
+	}
+	return *profile.DnsttSettings
+}
+
+func TestDnsttHumanVaydnsLinkRoundTripsWireFields(t *testing.T) {
+	link := "dnst://t.example.com/vaydns/socks?pubkey=" + dnsttTestKey + "&record-type=cname&clientid-size=4&max-qname-len=120&idle-timeout=2m&keepalive=5s#My%20VayDNS"
+	profiles, err := ParseConnectionProfileImports(link, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := dnsttWireSettings(t, profiles[0])
+	if settings.Transport != "vaydns" || settings.RecordType != "cname" || settings.ClientIdSize != 4 || settings.MaxQnameLen != 120 || settings.IdleTimeoutSeconds != 120 || settings.KeepaliveSeconds != 5 {
+		t.Fatalf("vaydns link wire fields wrong: %+v", settings)
+	}
+	exported, err := ExportConnectionProfile(profiles[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(exported, "/vaydns/") {
+		t.Fatalf("vaydns profile exported as dnstt link: %q", exported)
+	}
+	again, err := ParseConnectionProfileImports(exported, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTripped := dnsttWireSettings(t, again[0])
+	if roundTripped != settings {
+		t.Fatalf("vaydns round-trip lost wire fields: %+v != %+v", roundTripped, settings)
+	}
+}
+
+func TestDnsttHumanDnsttLinkRoundTrips(t *testing.T) {
+	link := "dnst://t.example.com/dnstt/socks?pubkey=" + dnsttTestKey + "#My%20DNSTT"
+	profiles, err := ParseConnectionProfileImports(link, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := dnsttWireSettings(t, profiles[0])
+	if settings.Transport != "dnstt" || settings.RecordType != "" || settings.ClientIdSize != 0 || settings.MaxQnameLen != 0 || settings.IdleTimeoutSeconds != 0 || settings.KeepaliveSeconds != 0 {
+		t.Fatalf("Stage 1 dnstt link gained wire fields: %+v", settings)
+	}
+	exported, err := ExportConnectionProfile(profiles[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(exported, "/dnstt/") || strings.Contains(exported, "record-type") || strings.Contains(exported, "clientid-size") {
+		t.Fatalf("dnstt profile exported unexpected wire params: %q", exported)
+	}
+}
+
+func TestDnsttLinkIgnoresWireParamsAndRejectsNonTxtRecord(t *testing.T) {
+	ignored := "dnst://t.example.com/dnstt/socks?pubkey=" + dnsttTestKey + "&clientid-size=4&idle-timeout=60s&keepalive=5s#Ignored"
+	profiles, err := ParseConnectionProfileImports(ignored, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := dnsttWireSettings(t, profiles[0])
+	if settings.ClientIdSize != 0 || settings.IdleTimeoutSeconds != 0 || settings.KeepaliveSeconds != 0 {
+		t.Fatalf("dnstt link wire params were not ignored: %+v", settings)
+	}
+	rejected := "dnst://t.example.com/dnstt/socks?pubkey=" + dnsttTestKey + "&record-type=cname#Rejected"
+	if _, err := ParseConnectionProfileImports(rejected, "resolver-custom", ""); err == nil {
+		t.Fatal("dnstt link with record-type=cname accepted")
+	}
+}
+
+func TestDnsttJSONVaydnsLinkRoundTrips(t *testing.T) {
+	raw, err := json.Marshal(map[string]any{
+		"tag": "My VayDNS JSON",
+		"transport": map[string]any{
+			"type": "vaydns", "domain": "t.example.com", "pubkey": dnsttTestKey,
+		},
+		"backend": map[string]any{"type": "ssh", "user": "mehmet", "password": "secret"},
+		"record_type": "srv", "dnstt_compat": true, "clientid_size": 3,
+		"max_qname_len": 200, "idle_timeout": "90s", "keepalive": 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := "dnst://" + base64.RawURLEncoding.EncodeToString(raw)
+	profiles, err := ParseConnectionProfileImports(link, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := dnsttWireSettings(t, profiles[0])
+	if settings.Transport != "vaydns" || settings.RecordType != "srv" || !settings.DnsttCompat || settings.ClientIdSize != 3 || settings.MaxQnameLen != 200 || settings.IdleTimeoutSeconds != 90 || settings.KeepaliveSeconds != 10 {
+		t.Fatalf("vaydns JSON link wire fields wrong: %+v", settings)
+	}
+	exported, err := ExportConnectionProfile(profiles[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := ParseConnectionProfileImports(exported, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if roundTripped := dnsttWireSettings(t, again[0]); roundTripped != settings {
+		t.Fatalf("vaydns JSON round-trip lost wire fields: %+v != %+v", roundTripped, settings)
+	}
+}
+
+func TestDnsttTransportsSlipstreamAndMasterdnsStillRejected(t *testing.T) {
+	for _, transport := range []string{"slipstream", "masterdns"} {
+		link := "dnst://" + "t.example.com/" + transport + "/socks?pubkey=" + dnsttTestKey + "#Nope"
+		if _, err := ParseConnectionProfileImports(link, "resolver-custom", ""); err == nil {
+			t.Fatalf("dnstt transport %q accepted", transport)
+		}
+	}
+}

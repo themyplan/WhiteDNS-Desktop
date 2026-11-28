@@ -1,10 +1,15 @@
 // WhiteDNS DNSTT engine: local SOCKS5 CONNECT over a VayDNS client library
-// tunnel in DNSTT-compat mode, with a SOCKS5 or SSH backend per stream.
+// tunnel, with a SOCKS5 or SSH backend per stream.
 //
-// Stage 1 only: the wire format is fixed to the original dnstt wire format
-// (DnsttCompat=true, 8-byte ClientID, TXT records, 253-byte QNAME). There is
-// no VayDNS-native mode, no SlipStream, no shadowsocks backend and no
-// record-type / ClientID-size / QNAME tuning anywhere in this stage.
+// Stage 2: two wire modes share this wrapper. "dnstt" (the default) speaks
+// the original dnstt wire format (DnsttCompat=true, 8-byte ClientID, TXT
+// records, 253-byte QNAME) and can talk to original DNSTT servers.
+// "vaydns" is the VayDNS-native mode (DnsttCompat=false unless
+// dnstt_compat is set): record type, ClientID size, QNAME length, idle
+// timeout and keep-alive are tunable, with the library's native defaults.
+// Both sides of a tunnel must use the same mode; a mismatched mode fails
+// silently (no handshake). There is no SlipStream, no shadowsocks backend
+// and no max_num_labels, RPS or DoH/DoT control anywhere in this stage.
 package main
 
 import (
@@ -38,8 +43,9 @@ import (
 // packaging check in desktop/scripts/verify-dnstt-package.py looks for it.
 const engineMarker = "WhiteDNS DNSTT engine"
 
-// Fixed DNSTT-compat wire values. These are not configurable: Stage 1
-// exposes no VayDNS mode switch and no wire tuning fields.
+// Fixed DNSTT-compat wire values. These are the DNSTT-compat preset: the
+// values a Stage 1 config (no transport/wire fields) resolves to, and the
+// defaults whenever the effective mode is DNSTT-compat.
 const (
 	dnsttRecordType     = "txt"
 	dnsttClientIDSize   = 8
@@ -50,6 +56,21 @@ const (
 	dnsttDefaultListen  = "127.0.0.1:10887"
 	dnsttDefaultDialSec = 90
 )
+
+// VayDNS-native defaults (the library's applyDefaults for native mode).
+const (
+	vaydnsClientIDSize  = 2
+	vaydnsMaxQnameLen   = 101
+	vaydnsIdleTimeout   = 10 * time.Second
+	vaydnsKeepAlive     = 2 * time.Second
+)
+
+// VayDNS-native record types from the dnstt-url-spec set. "null" and "caa"
+// exist in the wire spec but are not accepted: this build cannot emit them.
+var vaydnsRecordTypes = map[string]bool{
+	"txt": true, "cname": true, "a": true, "aaaa": true,
+	"mx": true, "ns": true, "srv": true,
+}
 
 var fallbackResolvers = []string{"8.8.8.8:53", "1.1.1.1:53"}
 
@@ -72,6 +93,80 @@ type config struct {
 	Username           string        `json:"username"`
 	Password           string        `json:"password"`
 	DialTimeoutSeconds int           `json:"dial_timeout_seconds"`
+	// Transport is "" (DNSTT-compat), "dnstt" or "vaydns" (VayDNS-native).
+	Transport string `json:"transport"`
+	// DnsttCompat forces DNSTT-compat wire format even in vaydns mode.
+	DnsttCompat bool `json:"dnstt_compat"`
+	// RecordType is "" (= "txt") or a record type; see validate().
+	RecordType string `json:"record_type"`
+	// ClientIDSize, MaxQnameLen, IdleTimeoutSeconds and KeepaliveSeconds
+	// are 0 for the mode default, otherwise an explicit value.
+	ClientIDSize       int `json:"clientid_size"`
+	MaxQnameLen        int `json:"max_qname_len"`
+	IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
+	KeepaliveSeconds   int `json:"keepalive_seconds"`
+}
+
+// effectiveTransport normalises an empty transport to the DNSTT-compat
+// default, so Stage 1 configs (no transport key) keep working unchanged.
+func (c config) effectiveTransport() string {
+	if c.Transport == "" {
+		return "dnstt"
+	}
+	return c.Transport
+}
+
+// effectiveCompat is true for DNSTT-compat mode and for native mode with
+// dnstt_compat forced on.
+func (c config) effectiveCompat() bool {
+	return c.effectiveTransport() == "dnstt" || c.DnsttCompat
+}
+
+func (c config) effectiveRecordType() string {
+	if c.RecordType == "" {
+		return dnsttRecordType
+	}
+	return c.RecordType
+}
+
+func (c config) effectiveClientIDSize() int {
+	if c.ClientIDSize != 0 {
+		return c.ClientIDSize
+	}
+	if c.effectiveCompat() {
+		return dnsttClientIDSize
+	}
+	return vaydnsClientIDSize
+}
+
+func (c config) effectiveMaxQnameLen() int {
+	if c.MaxQnameLen != 0 {
+		return c.MaxQnameLen
+	}
+	if c.effectiveCompat() {
+		return dnsttMaxQnameLen
+	}
+	return vaydnsMaxQnameLen
+}
+
+func (c config) effectiveIdleTimeout() time.Duration {
+	if c.IdleTimeoutSeconds != 0 {
+		return time.Duration(c.IdleTimeoutSeconds) * time.Second
+	}
+	if c.effectiveCompat() {
+		return dnsttIdleTimeout
+	}
+	return vaydnsIdleTimeout
+}
+
+func (c config) effectiveKeepAlive() time.Duration {
+	if c.KeepaliveSeconds != 0 {
+		return time.Duration(c.KeepaliveSeconds) * time.Second
+	}
+	if c.effectiveCompat() {
+		return dnsttKeepAlive
+	}
+	return vaydnsKeepAlive
 }
 
 func defaults() config {
@@ -129,6 +224,35 @@ func (c config) validate() error {
 	}
 	if err := c.Backend.validate(); err != nil {
 		return err
+	}
+	switch c.effectiveTransport() {
+	case "dnstt", "vaydns":
+	default:
+		return errors.New("transport must be dnstt or vaydns")
+	}
+	if c.effectiveCompat() {
+		if c.RecordType != "" && c.RecordType != "txt" {
+			return errors.New("DNSTT-compat mode only supports txt records")
+		}
+		if c.ClientIDSize != 0 && c.ClientIDSize != 8 {
+			return errors.New("DNSTT-compat mode requires an 8-byte client ID")
+		}
+	} else if c.RecordType != "" && !vaydnsRecordTypes[c.RecordType] {
+		return errors.New("VayDNS record type must be txt, cname, a, aaaa, mx, ns or srv")
+	} else if c.ClientIDSize != 0 && (c.ClientIDSize < 1 || c.ClientIDSize > 8) {
+		return errors.New("VayDNS client ID size must be between 1 and 8 bytes")
+	}
+	if c.MaxQnameLen != 0 && (c.MaxQnameLen < 64 || c.MaxQnameLen > 253) {
+		return errors.New("max QNAME length must be between 64 and 253")
+	}
+	if c.IdleTimeoutSeconds != 0 && (c.IdleTimeoutSeconds < 10 || c.IdleTimeoutSeconds > 300) {
+		return errors.New("idle timeout must be between 10 and 300 seconds")
+	}
+	if c.KeepaliveSeconds != 0 && (c.KeepaliveSeconds < 1 || c.KeepaliveSeconds > 60) {
+		return errors.New("keep-alive must be between 1 and 60 seconds")
+	}
+	if c.IdleTimeoutSeconds != 0 && c.KeepaliveSeconds != 0 && c.KeepaliveSeconds >= c.IdleTimeoutSeconds {
+		return errors.New("keep-alive must be shorter than the idle timeout")
 	}
 	if c.DialTimeoutSeconds < 5 || c.DialTimeoutSeconds > 120 {
 		return errors.New("dial timeout must be between 5 and 120 seconds")
@@ -232,8 +356,11 @@ func decodePrivateKeyPEM(encoded string) ([]byte, error) {
 	return nil, errors.New("invalid base64 private key")
 }
 
-// buildTunnel establishes one VayDNS session in DNSTT-compat mode using the
-// documented step-by-step client API.
+// buildTunnel establishes one VayDNS session using the documented
+// step-by-step client API. The wire values come from the configured
+// transport mode: the dnstt* constants are the DNSTT-compat preset and the
+// vaydns* constants the VayDNS-native defaults; explicit config values
+// override the mode default.
 func buildTunnel(cfg config, resolver string) (*client.Tunnel, error) {
 	r, err := client.NewResolver(client.ResolverTypeUDP, resolver)
 	if err != nil {
@@ -243,17 +370,16 @@ func buildTunnel(cfg config, resolver string) (*client.Tunnel, error) {
 	if err != nil {
 		return nil, err
 	}
-	// DNSTT-compat wire format, fixed for Stage 1.
-	ts.DnsttCompat = true
-	ts.RecordType = dnsttRecordType
-	ts.ClientIDSize = dnsttClientIDSize
-	ts.MaxQnameLen = dnsttMaxQnameLen
+	ts.DnsttCompat = cfg.effectiveCompat()
+	ts.RecordType = cfg.effectiveRecordType()
+	ts.ClientIDSize = cfg.effectiveClientIDSize()
+	ts.MaxQnameLen = cfg.effectiveMaxQnameLen()
 	t, err := client.NewTunnel(r, ts)
 	if err != nil {
 		return nil, err
 	}
-	t.IdleTimeout = dnsttIdleTimeout
-	t.KeepAlive = dnsttKeepAlive
+	t.IdleTimeout = cfg.effectiveIdleTimeout()
+	t.KeepAlive = cfg.effectiveKeepAlive()
 	t.OpenStreamTimeout = time.Duration(cfg.DialTimeoutSeconds) * time.Second
 	t.MaxStreams = dnsttMaxStreams
 	if err := t.InitiateResolverConnection(); err != nil {
@@ -779,7 +905,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	if *version {
-		fmt.Println(engineMarker + " 1.0.0; VayDNS v0.2.8 DNSTT-compat")
+		fmt.Println(engineMarker + " 1.0.0; VayDNS v0.2.8 DNSTT-compat + VayDNS native")
 		return nil
 	}
 	if *configFile == "" || *resolverFile == "" || fs.NArg() != 0 {

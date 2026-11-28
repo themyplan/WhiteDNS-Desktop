@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func validConfig() config {
@@ -179,5 +181,239 @@ func TestEffectiveResolversFallBackToPublicResolvers(t *testing.T) {
 	resolvers = cfg.effectiveResolvers()
 	if len(resolvers) != 3 || resolvers[0] != "9.9.9.9:53" {
 		t.Fatalf("profile resolvers must come first and deduplicate: %v", resolvers)
+	}
+}
+
+func TestTransportAcceptedAndRejected(t *testing.T) {
+	for _, transport := range []string{"", "dnstt", "vaydns"} {
+		cfg := validConfig()
+		cfg.Transport = transport
+		if err := cfg.validate(); err != nil {
+			t.Fatalf("transport %q rejected: %v", transport, err)
+		}
+	}
+	for _, transport := range []string{"slipstream", "masterdns", "vaydns-native", "DNSTT", "VayDNS"} {
+		cfg := validConfig()
+		cfg.Transport = transport
+		if err := cfg.validate(); err == nil {
+			t.Fatalf("transport %q accepted", transport)
+		}
+	}
+}
+
+// A Stage 1 config has no transport or wire fields at all: it must resolve
+// to the exact DNSTT-compat preset (the Stage 1 fixed values).
+func TestStage1ConfigDefaultsToCompatPreset(t *testing.T) {
+	raw := `{"zone":"t.example.com","pubkey":"` + strings.Repeat("ab", 32) + `","backend":{"type":"socks"},"listen":"127.0.0.1:10887","dial_timeout_seconds":90}`
+	cfg := defaults()
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.effectiveTransport() != "dnstt" || !cfg.effectiveCompat() {
+		t.Fatalf("Stage 1 config is not DNSTT-compat: transport=%q compat=%v", cfg.effectiveTransport(), cfg.effectiveCompat())
+	}
+	if cfg.effectiveRecordType() != "txt" || cfg.effectiveClientIDSize() != 8 || cfg.effectiveMaxQnameLen() != 253 {
+		t.Fatalf("Stage 1 wire preset wrong: record=%q clientid=%d qname=%d", cfg.effectiveRecordType(), cfg.effectiveClientIDSize(), cfg.effectiveMaxQnameLen())
+	}
+	if cfg.effectiveIdleTimeout() != 2*time.Minute || cfg.effectiveKeepAlive() != 10*time.Second {
+		t.Fatalf("Stage 1 timeout preset wrong: idle=%v keepalive=%v", cfg.effectiveIdleTimeout(), cfg.effectiveKeepAlive())
+	}
+}
+
+func TestVaydnsNativeDefaults(t *testing.T) {
+	cfg := validConfig()
+	cfg.Transport = "vaydns"
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.effectiveCompat() {
+		t.Fatal("vaydns transport must not be compat by default")
+	}
+	if cfg.effectiveRecordType() != "txt" || cfg.effectiveClientIDSize() != 2 || cfg.effectiveMaxQnameLen() != 101 {
+		t.Fatalf("native defaults wrong: record=%q clientid=%d qname=%d", cfg.effectiveRecordType(), cfg.effectiveClientIDSize(), cfg.effectiveMaxQnameLen())
+	}
+	if cfg.effectiveIdleTimeout() != 10*time.Second || cfg.effectiveKeepAlive() != 2*time.Second {
+		t.Fatalf("native timeout defaults wrong: idle=%v keepalive=%v", cfg.effectiveIdleTimeout(), cfg.effectiveKeepAlive())
+	}
+}
+
+func TestRecordTypeBoundsPerMode(t *testing.T) {
+	for _, recordType := range []string{"txt", "cname", "a", "aaaa", "mx", "ns", "srv"} {
+		cfg := validConfig()
+		cfg.Transport = "vaydns"
+		cfg.RecordType = recordType
+		if err := cfg.validate(); err != nil {
+			t.Fatalf("vaydns record type %q rejected: %v", recordType, err)
+		}
+	}
+	for _, recordType := range []string{"null", "caa", "TXT", "CNAME", "ptr"} {
+		cfg := validConfig()
+		cfg.Transport = "vaydns"
+		cfg.RecordType = recordType
+		if err := cfg.validate(); err == nil {
+			t.Fatalf("vaydns record type %q accepted", recordType)
+		}
+	}
+	// DNSTT-compat mode is txt only.
+	cfg := validConfig()
+	cfg.RecordType = "txt"
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("dnstt record type txt rejected: %v", err)
+	}
+	for _, recordType := range []string{"cname", "a", "null"} {
+		cfg := validConfig()
+		cfg.RecordType = recordType
+		if err := cfg.validate(); err == nil {
+			t.Fatalf("dnstt record type %q accepted", recordType)
+		}
+	}
+}
+
+func TestClientIDSizeBoundsPerMode(t *testing.T) {
+	for _, size := range []int{1, 2, 8} {
+		cfg := validConfig()
+		cfg.Transport = "vaydns"
+		cfg.ClientIDSize = size
+		if err := cfg.validate(); err != nil {
+			t.Fatalf("vaydns client ID size %d rejected: %v", size, err)
+		}
+	}
+	for _, size := range []int{-1, 9} {
+		cfg := validConfig()
+		cfg.Transport = "vaydns"
+		cfg.ClientIDSize = size
+		if err := cfg.validate(); err == nil {
+			t.Fatalf("vaydns client ID size %d accepted", size)
+		}
+	}
+	// DNSTT-compat mode: only 0 (default 8) or exactly 8.
+	cfg := validConfig()
+	cfg.ClientIDSize = 8
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("dnstt client ID size 8 rejected: %v", err)
+	}
+	for _, size := range []int{1, 2, 7, 9} {
+		cfg := validConfig()
+		cfg.ClientIDSize = size
+		if err := cfg.validate(); err == nil {
+			t.Fatalf("dnstt client ID size %d accepted", size)
+		}
+	}
+}
+
+func TestMaxQnameLenBounds(t *testing.T) {
+	for _, transport := range []string{"dnstt", "vaydns"} {
+		for _, qname := range []int{64, 101, 253} {
+			cfg := validConfig()
+			cfg.Transport = transport
+			cfg.MaxQnameLen = qname
+			if err := cfg.validate(); err != nil {
+				t.Fatalf("%s max QNAME %d rejected: %v", transport, qname, err)
+			}
+		}
+		for _, qname := range []int{63, 254} {
+			cfg := validConfig()
+			cfg.Transport = transport
+			cfg.MaxQnameLen = qname
+			if err := cfg.validate(); err == nil {
+				t.Fatalf("%s max QNAME %d accepted", transport, qname)
+			}
+		}
+	}
+}
+
+func TestIdleAndKeepaliveBounds(t *testing.T) {
+	for _, transport := range []string{"dnstt", "vaydns"} {
+		cfg := validConfig()
+		cfg.Transport = transport
+		cfg.IdleTimeoutSeconds = 9
+		if err := cfg.validate(); err == nil {
+			t.Fatalf("%s idle timeout 9s accepted", transport)
+		}
+		cfg.IdleTimeoutSeconds = 301
+		if err := cfg.validate(); err == nil {
+			t.Fatalf("%s idle timeout 301s accepted", transport)
+		}
+		cfg.IdleTimeoutSeconds = 0
+		cfg.KeepaliveSeconds = 0
+		if err := cfg.validate(); err != nil {
+			t.Fatalf("%s idle 0 / keepalive 0 rejected: %v", transport, err)
+		}
+		cfg.KeepaliveSeconds = 61
+		if err := cfg.validate(); err == nil {
+			t.Fatalf("%s keep-alive 61s accepted", transport)
+		}
+		// Keep-alive must be shorter than the idle timeout when both are set.
+		cfg.KeepaliveSeconds = 60
+		cfg.IdleTimeoutSeconds = 60
+		if err := cfg.validate(); err == nil {
+			t.Fatalf("%s keep-alive equal to idle timeout accepted", transport)
+		}
+		cfg.IdleTimeoutSeconds = 61
+		if err := cfg.validate(); err != nil {
+			t.Fatalf("%s keep-alive 60s with idle 61s rejected: %v", transport, err)
+		}
+	}
+}
+
+func TestCompatForcing(t *testing.T) {
+	// DNSTT-compat mode rejects a non-txt record type outright.
+	cfg := validConfig()
+	cfg.RecordType = "cname"
+	if err := cfg.validate(); err == nil {
+		t.Fatal("dnstt + record-type=cname accepted")
+	}
+	// VayDNS mode with dnstt_compat forced on is accepted with defaults:
+	// the effective wire is compat.
+	cfg = validConfig()
+	cfg.Transport = "vaydns"
+	cfg.DnsttCompat = true
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("vaydns + dnstt_compat=true rejected: %v", err)
+	}
+	if !cfg.effectiveCompat() || cfg.effectiveClientIDSize() != 8 || cfg.effectiveMaxQnameLen() != 253 {
+		t.Fatalf("vaydns + dnstt_compat=true did not resolve to the compat preset: compat=%v clientid=%d qname=%d", cfg.effectiveCompat(), cfg.effectiveClientIDSize(), cfg.effectiveMaxQnameLen())
+	}
+	if cfg.effectiveIdleTimeout() != 2*time.Minute || cfg.effectiveKeepAlive() != 10*time.Second {
+		t.Fatalf("vaydns + dnstt_compat=true timeout preset wrong: idle=%v keepalive=%v", cfg.effectiveIdleTimeout(), cfg.effectiveKeepAlive())
+	}
+	// Explicit values still override the mode default.
+	cfg = validConfig()
+	cfg.Transport = "vaydns"
+	cfg.ClientIDSize = 4
+	cfg.MaxQnameLen = 120
+	cfg.IdleTimeoutSeconds = 60
+	cfg.KeepaliveSeconds = 5
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.effectiveClientIDSize() != 4 || cfg.effectiveMaxQnameLen() != 120 || cfg.effectiveIdleTimeout() != 60*time.Second || cfg.effectiveKeepAlive() != 5*time.Second {
+		t.Fatalf("explicit wire values not honoured: clientid=%d qname=%d idle=%v keepalive=%v", cfg.effectiveClientIDSize(), cfg.effectiveMaxQnameLen(), cfg.effectiveIdleTimeout(), cfg.effectiveKeepAlive())
+	}
+}
+
+func TestCompatForcingRejectsNonCompatWireValues(t *testing.T) {
+	// vaydns + dnstt_compat=true is compat wire format, so a non-txt
+	// record type must be rejected, not silently forced to txt by the
+	// library.
+	cfg := validConfig()
+	cfg.Transport = "vaydns"
+	cfg.DnsttCompat = true
+	cfg.RecordType = "cname"
+	if err := cfg.validate(); err == nil {
+		t.Fatal("vaydns + dnstt_compat=true + record-type=cname accepted")
+	}
+	// Same for a non-8-byte client ID in forced-compat mode.
+	cfg = validConfig()
+	cfg.Transport = "vaydns"
+	cfg.DnsttCompat = true
+	cfg.ClientIDSize = 2
+	if err := cfg.validate(); err == nil {
+		t.Fatal("vaydns + dnstt_compat=true + clientid-size=2 accepted")
 	}
 }
