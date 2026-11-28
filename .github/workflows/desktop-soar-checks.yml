@@ -38,7 +38,11 @@ jobs:
           go -C Soar test ./... -count=1 -timeout=120s
           go -C Soar/third_party/soar test ./... -count=1 -timeout=180s
       - name: Test DNSTT engine
-        run: go -C Dnstt test ./... -count=1 -timeout=120s
+        # No go.sum is committed for Dnstt by design (see desktop/Makefile),
+        # so resolve the VayDNS dependency set here before testing.
+        run: |
+          go -C Dnstt mod tidy
+          go -C Dnstt test ./... -count=1 -timeout=120s
       - name: Install browser test tools
         run: |
           npm install --prefix "$RUNNER_TEMP/browser-check" --no-package-lock playwright@1.58.2

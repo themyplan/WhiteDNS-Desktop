@@ -128,7 +128,11 @@ jobs:
           go -C Soar/third_party/soar test ./... -count=1 -timeout=180s
       - name: Test DNSTT wrapper
         if: matrix.artifact == 'whitedns-desktop-windows-x64'
-        run: go -C Dnstt test ./... -count=1 -timeout=120s
+        # No go.sum is committed for Dnstt by design (see desktop/Makefile),
+        # so resolve the VayDNS dependency set here before testing.
+        run: |
+          go -C Dnstt mod tidy
+          go -C Dnstt test ./... -count=1 -timeout=120s
       - name: Build package
         shell: bash
         run: |
