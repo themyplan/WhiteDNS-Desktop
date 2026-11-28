@@ -344,7 +344,6 @@ func parseDnsttJSONLink(rest, resolverProfileID string) (model.ConnectionProfile
 		ClientIdSize: payload.ClientIDSize,
 		MaxQnameLen:  payload.MaxQnameLen,
 	}
-	var err error
 	if wire.IdleTimeoutSeconds, err = parseDnsttJSONDuration(payload.IdleTimeout, "idle_timeout"); err != nil {
 		return model.ConnectionProfile{}, true, err
 	}
