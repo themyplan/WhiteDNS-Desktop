@@ -325,13 +325,12 @@ func (b backendConfig) dialStream(stream net.Conn, network, address string) (net
 			_ = stream.Close()
 			return nil, err
 		}
-		go ssh.DiscardRequests(requests)
-		go func() {
-			for ch := range channels {
-				_ = ch.Reject(ssh.UnknownChannelType, "unsupported channel")
-			}
-		}()
-		return sshConn.Dial(network, address)
+		// ssh.NewClient takes over the channels/requests: it discards
+		// global requests and rejects unknown channels internally, so
+		// no manual DiscardRequests / channel-reject goroutine is needed.
+		// ssh.Conn itself has no Dial method; *ssh.Client does.
+		client := ssh.NewClient(sshConn, channels, requests)
+		return client.Dial(network, address)
 	default:
 		_ = stream.Close()
 		return nil, errors.New("DNSTT backend must be socks or ssh")
@@ -475,7 +474,7 @@ func probeBackend(ctx context.Context, dial dialFunc) error {
 	return nil
 }
 
-type proxy struct {
+type localProxy struct {
 	cfg      config
 	dial     dialFunc
 	manager  *tunnelManager
@@ -483,7 +482,7 @@ type proxy struct {
 	download atomic.Int64
 }
 
-func (p *proxy) handle(ctx context.Context, local net.Conn) {
+func (p *localProxy) handle(ctx context.Context, local net.Conn) {
 	defer local.Close()
 	done := make(chan struct{})
 	defer close(done)
@@ -648,7 +647,7 @@ func (w *countWriter) Write(data []byte) (int, error) {
 	return n, err
 }
 
-func (p *proxy) serve(ctx context.Context, listener net.Listener) error {
+func (p *localProxy) serve(ctx context.Context, listener net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer listener.Close()
 	go func() { <-ctx.Done(); _ = listener.Close() }()
@@ -674,7 +673,7 @@ func (p *proxy) serve(ctx context.Context, listener net.Listener) error {
 	}
 }
 
-func telemetry(ctx context.Context, p *proxy) {
+func telemetry(ctx context.Context, p *localProxy) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var previousUp, previousDown int64
@@ -815,7 +814,7 @@ func run(ctx context.Context, args []string) error {
 	fmt.Println("WD_PROGRESS phase=session percent=90")
 	manager := newTunnelManager(cfg)
 	defer manager.close()
-	p := &proxy{cfg: cfg, dial: manager.dial, manager: manager}
+	p := &localProxy{cfg: cfg, dial: manager.dial, manager: manager}
 	go telemetry(ctx, p)
 	// DNSTT is slow: the first connection takes many seconds. Keep probing
 	// (rebuilding the session and rotating resolvers on failure) until the
