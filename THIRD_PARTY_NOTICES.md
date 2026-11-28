@@ -14,6 +14,17 @@ Soar is a project of **Lantern**, not an original WhiteDNS tunneling protocol.
 
 The Soar helper also uses Go and golang.org/x/crypto and golang.org/x/sys under their BSD-style licenses. Their full license texts are included in release packages under `licenses/`.
 
+## VayDNS (DNSTT engine)
+
+VayDNS is a fork of `dnstt` by net2share, used here only as a client
+library in DNSTT-compat mode.
+
+- Original source: https://github.com/net2share/vaydns
+- Upstream version: v0.2.8, commit a0ff70110d5e96686ab8f4c8e1c44cd09be07a75
+- License: CC0-1.0, retained in `Dnstt/COPYING` and distributed as `licenses/DNSTT-LICENSE.txt`.
+- Pinned in `vendor/dnstt.json`. The wrapper in `Dnstt/` is WhiteDNS code;
+  VayDNS-native mode and SlipStream are not exposed in Stage 1.
+
 ## Other engines and desktop components
 
 MasterDNS: https://github.com/masterking32/MasterDnsVPN — see the vendored `MasterDnsVPN` source and its license.

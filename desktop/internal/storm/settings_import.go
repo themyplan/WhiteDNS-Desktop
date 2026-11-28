@@ -28,6 +28,9 @@ func ParseSettingsProfileTOML(rawText, suggestedName string, importType string) 
 	if profile.ImportType == model.ImportTypeSoar {
 		return model.SettingsProfile{}, fmt.Errorf("Soar settings come from a soar:// link, subscription, or full backup; MasterDNS TOML does not apply")
 	}
+	if profile.ImportType == model.ImportTypeDnstt {
+		return model.SettingsProfile{}, fmt.Errorf("DNSTT settings come from a dnst:// link, subscription, or full backup; MasterDNS TOML does not apply")
+	}
 	if profile.ImportType == model.ImportTypeCottenDNS {
 		options, parseErr := cottendns.ParseOptions(rawText)
 		if parseErr != nil {

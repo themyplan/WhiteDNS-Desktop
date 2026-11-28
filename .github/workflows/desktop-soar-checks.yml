@@ -20,6 +20,8 @@ jobs:
           cache-dependency-path: |
             desktop/go.sum
             Soar/go.sum
+            # Dnstt/go.sum: add once `go mod tidy` has generated it in CI
+            # (no go.sum is committed for Dnstt by design).
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
@@ -35,6 +37,8 @@ jobs:
         run: |
           go -C Soar test ./... -count=1 -timeout=120s
           go -C Soar/third_party/soar test ./... -count=1 -timeout=180s
+      - name: Test DNSTT engine
+        run: go -C Dnstt test ./... -count=1 -timeout=120s
       - name: Install browser test tools
         run: |
           npm install --prefix "$RUNNER_TEMP/browser-check" --no-package-lock playwright@1.58.2

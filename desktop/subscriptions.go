@@ -11,7 +11,7 @@ import (
 )
 
 func attachImportedResolvers(state *model.AppState, p *model.ConnectionProfile) {
-	if p.ImportType != model.ImportTypeSoar || len(p.BootstrapResolvers) == 0 {
+	if (p.ImportType != model.ImportTypeSoar && p.ImportType != model.ImportTypeDnstt) || len(p.BootstrapResolvers) == 0 {
 		return
 	}
 	id := p.ID + "-dns"

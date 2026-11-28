@@ -40,6 +40,8 @@ type Options struct {
 	BinaryPath               string
 	SoarBinaryPath           string
 	SoarSource               string
+	DnsttBinaryPath          string
+	DnsttSource              string
 	CottenDNSBinaryPath      string
 	XrayBinaryPath           string
 	XrayCoresDir             string
@@ -559,6 +561,10 @@ func (m *Manager) resolveBinaryForEngine(ctx context.Context, engine string) (st
 		binaryOverride = m.options.SoarBinaryPath
 		sourceDir = strings.TrimSpace(m.options.SoarSource)
 	}
+	if engine == model.ImportTypeDnstt {
+		binaryOverride = m.options.DnsttBinaryPath
+		sourceDir = strings.TrimSpace(m.options.DnsttSource)
+	}
 	if binaryOverride != "" {
 		if isExecutableFile(binaryOverride) {
 			return binaryOverride, nil
@@ -607,7 +613,7 @@ func (m *Manager) resolveBinaryForEngine(ctx context.Context, engine string) (st
 	defer cancel()
 	m.log("Building " + engineName + " helper from source")
 	pkg := "./cmd/client"
-	if engine == model.ImportTypeSoar {
+	if engine == model.ImportTypeSoar || engine == model.ImportTypeDnstt {
 		pkg = "."
 	}
 	cmd := exec.CommandContext(buildCtx, "go", "build", "-buildvcs=false", "-o", out, pkg)
@@ -1777,6 +1783,10 @@ func findClientBinaryInDirForEngine(dir string, engine string) (string, bool) {
 			if !strings.Contains(lower, "soar") {
 				continue
 			}
+		} else if normalizeDNSEngine(engine) == model.ImportTypeDnstt {
+			if !strings.Contains(lower, "dnstt") {
+				continue
+			}
 		} else if !strings.Contains(lower, "masterdns") && !strings.Contains(lower, "masterdnsvpn") {
 			continue
 		}
@@ -1830,6 +1840,9 @@ func helperPlatformNameForEngine(engine string) string {
 	if normalizeDNSEngine(engine) == model.ImportTypeSoar {
 		prefix = "soar-client-"
 	}
+	if normalizeDNSEngine(engine) == model.ImportTypeDnstt {
+		prefix = "dnstt-client-"
+	}
 	name := prefix + goruntime.GOOS + "-" + goruntime.GOARCH
 	if goruntime.GOOS == "windows" {
 		name += ".exe"
@@ -1871,6 +1884,9 @@ func helperNameCandidatesForEngine(engine string) []string {
 	if engine == model.ImportTypeSoar {
 		return []string{platformName, "soar-client" + exe}
 	}
+	if engine == model.ImportTypeDnstt {
+		return []string{platformName, "dnstt-client" + exe}
+	}
 	if engine == model.ImportTypeCottenDNS {
 		return []string{
 			platformName,
@@ -1895,6 +1911,9 @@ func normalizeDNSEngine(engine string) string {
 	if model.NormalizeImportType(engine) == model.ImportTypeSoar {
 		return model.ImportTypeSoar
 	}
+	if model.NormalizeImportType(engine) == model.ImportTypeDnstt {
+		return model.ImportTypeDnstt
+	}
 	if model.NormalizeImportType(engine) == model.ImportTypeCottenDNS {
 		return model.ImportTypeCottenDNS
 	}
@@ -1904,6 +1923,9 @@ func normalizeDNSEngine(engine string) string {
 func dnsEngineDisplayName(engine string) string {
 	if normalizeDNSEngine(engine) == model.ImportTypeSoar {
 		return "Soar"
+	}
+	if normalizeDNSEngine(engine) == model.ImportTypeDnstt {
+		return "DNSTT"
 	}
 	if normalizeDNSEngine(engine) == model.ImportTypeCottenDNS {
 		return "CottenDNS"

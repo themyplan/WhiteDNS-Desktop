@@ -90,6 +90,8 @@ jobs:
             MasterDnsVPN/go.sum
             CottenDNS/go.sum
             Soar/go.sum
+            # Dnstt/go.sum: add once `go mod tidy` has generated it in CI
+            # (no go.sum is committed for Dnstt by design).
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -124,6 +126,9 @@ jobs:
         run: |
           go -C Soar test ./... -count=1 -timeout=120s
           go -C Soar/third_party/soar test ./... -count=1 -timeout=180s
+      - name: Test DNSTT wrapper
+        if: matrix.artifact == 'whitedns-desktop-windows-x64'
+        run: go -C Dnstt test ./... -count=1 -timeout=120s
       - name: Build package
         shell: bash
         run: |
@@ -143,6 +148,9 @@ jobs:
 
       - name: Verify embedded Soar engine
         run: python3 desktop/scripts/verify-soar-package.py "${{ matrix.kind == 'macos' && 'darwin' || matrix.kind }}" "${{ matrix.arch }}"
+
+      - name: Verify embedded DNSTT engine
+        run: python3 desktop/scripts/verify-dnstt-package.py "${{ matrix.kind == 'macos' && 'darwin' || matrix.kind }}" "${{ matrix.arch }}"
 
       - name: Verify embedded CottenDNS engine
         run: python3 desktop/scripts/verify-cottendns-package.py "${{ matrix.kind == 'macos' && 'darwin' || matrix.kind }}" "${{ matrix.arch }}"

@@ -232,6 +232,7 @@ prepare-embedded-client:
 	$(MAKE) masterdns-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
 	$(MAKE) cottendns-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
 	$(MAKE) soar-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
+	$(MAKE) dnstt-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
 
 prepare-embedded-macos-clients:
 	$(MAKE) prepare-embedded-client TARGET_GOOS=darwin TARGET_GOARCH="$(MACOS_CLIENT_ARCH)"
@@ -269,6 +270,8 @@ prepare-embedded-platform:
 	fi
 	$(MAKE) masterdns-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
 	$(MAKE) cottendns-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
+	$(MAKE) soar-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
+	$(MAKE) dnstt-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
 	$(MAKE) xray-core-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
 	@set -e; \
 	core="xray-$(TARGET_GOOS)-$(TARGET_GOARCH)"; \
@@ -501,6 +504,7 @@ package-assets:
 	cp ../vendor/licenses/Xray-LICENSE.txt build/bin/licenses/Xray-LICENSE.txt
 	cp "$$(go list -m -f '{{.Dir}}' github.com/wailsapp/wails/v2)/LICENSE" build/bin/licenses/Wails-LICENSE.txt
 	cp ../Soar/third_party/soar/LICENSE build/bin/licenses/Soar-LICENSE.txt
+	cp ../Dnstt/COPYING build/bin/licenses/DNSTT-LICENSE.txt
 	cp ../Soar/third_party/soar/WHITEDNS_CHANGES.md build/bin/licenses/Soar-WHITEDNS-CHANGES.md
 	cp ../Soar/data/THIRD_PARTY.md build/bin/licenses/Soar-DATA-NOTICES.md
 	cp ../MasterDnsVPN/LICENSE build/bin/licenses/MasterDNS-LICENSE.txt
@@ -540,7 +544,7 @@ test-stormdns: test-masterdns
 test-cottendns:
 	cd $(COTTENDNS_DIR) && go test ./...
 
-dns-clients: masterdns-client cottendns-client soar-client
+dns-clients: masterdns-client cottendns-client soar-client dnstt-client
 
 masterdns-client: stormdns-client
 
@@ -657,7 +661,7 @@ $(VERSION_FROM_ARGS):
 	@:
 endif
 
-.PHONY: soar-client soar-client-target
+.PHONY: soar-client soar-client-target dnstt-client dnstt-client-target
 soar-client:
 	$(MAKE) soar-client-target TARGET_GOOS=$(GOOS_VALUE) TARGET_GOARCH=$(GOARCH_VALUE)
 
@@ -668,4 +672,18 @@ soar-client-target:
 	if [ "$(TARGET_GOOS)" = "windows" ]; then helper="$$helper.exe"; fi; \
 	mkdir -p clients "$(GO_BUILD_CACHE)"; \
 	(cd ../Soar && CGO_ENABLED=0 GOCACHE="$(GO_BUILD_CACHE)" GOOS="$(TARGET_GOOS)" GOARCH="$(TARGET_GOARCH)" go build -mod=readonly -trimpath -buildvcs=false -ldflags "$(HELPER_GO_LDFLAGS)" -o "../desktop/clients/$$helper" .); \
+	chmod 755 "clients/$$helper"
+
+dnstt-client:
+	$(MAKE) dnstt-client-target TARGET_GOOS=$(GOOS_VALUE) TARGET_GOARCH=$(GOARCH_VALUE)
+
+# No go.sum is committed for Dnstt (no Go toolchain on some build machines by
+# design), so resolve the VayDNS dependency set here before building in CI.
+dnstt-client-target:
+	@set -e; \
+	if [ -z "$(TARGET_GOOS)" ] || [ -z "$(TARGET_GOARCH)" ]; then printf 'Target OS and arch required\n' >&2; exit 1; fi; \
+	helper="dnstt-client-$(TARGET_GOOS)-$(TARGET_GOARCH)"; \
+	if [ "$(TARGET_GOOS)" = "windows" ]; then helper="$$helper.exe"; fi; \
+	mkdir -p clients "$(GO_BUILD_CACHE)"; \
+	(cd ../Dnstt && go mod tidy && CGO_ENABLED=0 GOCACHE="$(GO_BUILD_CACHE)" GOOS="$(TARGET_GOOS)" GOARCH="$(TARGET_GOARCH)" go build -mod=readonly -trimpath -buildvcs=false -o "../desktop/clients/$$helper" .); \
 	chmod 755 "clients/$$helper"

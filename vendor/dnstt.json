@@ -1,0 +1,7 @@
+{
+  "repository": "https://github.com/net2share/vaydns",
+  "version": "v0.2.8",
+  "commit": "a0ff70110d5e96686ab8f4c8e1c44cd09be07a75",
+  "directory": "Dnstt",
+  "notes": "VayDNS client library in DNSTT-compat mode only; VayDNS-native mode and SlipStream are Stage 2/3, not exposed."
+}

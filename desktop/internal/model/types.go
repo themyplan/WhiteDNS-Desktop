@@ -40,11 +40,13 @@ const (
 	DefaultV2RayProfileID      = "v2ray-default"
 	DefaultV2RaySettingsID     = "v2ray-settings-default"
 
-	ImportTypeMasterDNS   = "masterdns"
-	ImportTypeStormDNS    = "stormdns"
-	ImportTypeCottenDNS   = "cottendns"
-	ImportTypeSoar        = "soar"
-	DefaultSoarSettingsID = "settings-soar-preset"
+	ImportTypeMasterDNS    = "masterdns"
+	ImportTypeStormDNS     = "stormdns"
+	ImportTypeCottenDNS    = "cottendns"
+	ImportTypeSoar         = "soar"
+	ImportTypeDnstt        = "dnstt"
+	DefaultSoarSettingsID  = "settings-soar-preset"
+	DefaultDnsttSettingsID = "settings-dnstt-preset"
 
 	V2RayProtocolVLESS       = "vless"
 	V2RayProtocolVMess       = "vmess"
@@ -68,6 +70,8 @@ func NormalizeImportType(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case ImportTypeSoar:
 		return ImportTypeSoar
+	case ImportTypeDnstt:
+		return ImportTypeDnstt
 	case ImportTypeStormDNS:
 		return ImportTypeStormDNS
 	case ImportTypeCottenDNS:
@@ -79,6 +83,7 @@ func NormalizeImportType(value string) string {
 
 type ConnectionProfile struct {
 	SoarSettings       *SoarSettings       `json:"soarSettings,omitempty"`
+	DnsttSettings      *DnsttSettings      `json:"dnsttSettings,omitempty"`
 	BootstrapResolvers []string            `json:"bootstrapResolvers,omitempty"`
 	RemoteID           string              `json:"remoteId,omitempty"`
 	Subscription       *SubscriptionSource `json:"subscription,omitempty"`

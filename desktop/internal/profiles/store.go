@@ -265,6 +265,20 @@ func NormalizeState(state model.AppState) model.AppState {
 			break
 		}
 	}
+	for _, p := range state.ConnectionProfiles {
+		if p.ImportType == model.ImportTypeDnstt {
+			found := false
+			for _, setting := range state.SettingsProfiles {
+				if setting.ID == model.DefaultDnsttSettingsID {
+					found = true
+				}
+			}
+			if !found {
+				state.SettingsProfiles = append(state.SettingsProfiles, model.DefaultDnsttSettingsProfile())
+			}
+			break
+		}
+	}
 	state.V2RayProfiles = normalizeV2RayProfiles(state.V2RayProfiles)
 	state.V2RaySubscriptions = normalizeV2RaySubscriptions(state.V2RaySubscriptions)
 	state.V2RaySettingsProfiles = normalizeV2RaySettingsProfiles(state.V2RaySettingsProfiles)

@@ -5,6 +5,7 @@ export interface ConnectionProfile {
   id: string;
   name: string;
   soarSettings?: SoarSettings;
+  dnsttSettings?: DnsttSettings;
   bootstrapResolvers?: string[];
   subscription?: SubscriptionSource;
   remoteId?: string;
@@ -16,7 +17,7 @@ export interface ConnectionProfile {
   resolverProfileId: string;
 }
 
-export type ImportType = "masterdns" | "stormdns" | "cottendns" | "soar";
+export type ImportType = "masterdns" | "stormdns" | "cottendns" | "soar" | "dnstt";
 
 export type CottenDNSOptionValue = string | number | boolean | string[];
 
@@ -630,6 +631,15 @@ export interface SoarSettings {
  transport:string;discovery:boolean;country:string;discoveryWant:number;discoveryConcurrency:number;discoveryPaceMs:number;
  safeQName:number;maxQName:number;maxAnswer:number;holdMs:number;maxInflight:number;maxPathWindow:number;maxStreams:number;
  streamWindowKiB:number;sendBufferKiB:number;sessionIdleSeconds:number;dialTimeoutSeconds:number;
+}
+// DNSTT settings are minimal on purpose: backend type plus its credentials.
+// Wire values are fixed by the DNSTT wire format (DnsttCompat, TXT records,
+// 8-byte ClientID, 253-byte QNAME) and are not exposed anywhere.
+export interface DnsttSettings {
+ backendType:string;
+ backendUser?:string;
+ backendPassword?:string;
+ backendPk?:string;
 }
 export interface SubscriptionSource {
  url:string;remoteId:string;allowHttp:boolean;updatedAt:number;intervalHours:number;upload:number;download:number;total:number;expiresAt:number;
