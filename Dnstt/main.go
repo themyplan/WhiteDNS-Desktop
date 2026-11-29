@@ -8,18 +8,30 @@
 // dnstt_compat is set): record type, ClientID size, QNAME length, idle
 // timeout and keep-alive are tunable, with the library's native defaults.
 // Both sides of a tunnel must use the same mode; a mismatched mode fails
-// silently (no handshake). There is no SlipStream, no shadowsocks backend
-// and no max_num_labels, RPS or DoH/DoT control anywhere in this stage.
+// silently (no handshake).
+//
+// Stage 3: "slipstream" uses the prebuilt slipstream-client (Rust, Mygod
+// slipstream-rust v0.1.1) as a child process instead of the VayDNS library.
+// The child's TCP listener is a PLAIN TCP port-forward, not SOCKS5: each
+// accepted connection is one QUIC stream, and the SOCKS5/SSH backend
+// protocol is spoken OVER that stream to the server backend. So the
+// wrapper dials the child's listener for every stream and reuses the
+// existing SOCKS/SSH backend dialers. There is no pubkey for SlipStream
+// (the server is pinned with an optional certificate instead), no
+// shadowsocks backend and no max_num_labels, RPS or DoH/DoT control
+// anywhere in this stage.
 package main
 
 import (
 	"bufio"
 	"context"
 	"crypto/hmac"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -27,7 +39,11 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,6 +81,12 @@ const (
 	vaydnsKeepAlive     = 2 * time.Second
 )
 
+// SlipStream defaults (slipstream-client CLI defaults).
+const (
+	slipstreamDefaultCongestionControl = "bbr"
+	slipstreamDefaultKeepAliveMs       = 400
+)
+
 // VayDNS-native record types from the dnstt-url-spec set. "null" and "caa"
 // exist in the wire spec but are not accepted: this build cannot emit them.
 var vaydnsRecordTypes = map[string]bool{
@@ -93,7 +115,8 @@ type config struct {
 	Username           string        `json:"username"`
 	Password           string        `json:"password"`
 	DialTimeoutSeconds int           `json:"dial_timeout_seconds"`
-	// Transport is "" (DNSTT-compat), "dnstt" or "vaydns" (VayDNS-native).
+	// Transport is "" (DNSTT-compat), "dnstt", "vaydns" (VayDNS-native)
+	// or "slipstream" (prebuilt slipstream-client child process).
 	Transport string `json:"transport"`
 	// DnsttCompat forces DNSTT-compat wire format even in vaydns mode.
 	DnsttCompat bool `json:"dnstt_compat"`
@@ -105,6 +128,18 @@ type config struct {
 	MaxQnameLen        int `json:"max_qname_len"`
 	IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
 	KeepaliveSeconds   int `json:"keepalive_seconds"`
+	// SlipStream-only fields (ignored by the dnstt/vaydns modes).
+	// Cert is the server leaf certificate as base64url-encoded DER bytes;
+	// empty means no pinning (the child warns that this allows MITM).
+	Cert string `json:"cert"`
+	// Authoritative is an optional authoritative DNS server (IP:port)
+	// passed to slipstream-client as --authoritative.
+	Authoritative string `json:"authoritative"`
+	// CongestionControl is "" (= "bbr"), "bbr" or "dcubic".
+	CongestionControl string `json:"congestion_control"`
+	// KeepAliveIntervalMs is 0 (= 400) or a keep-alive interval in
+	// milliseconds for the SlipStream QUIC connection.
+	KeepAliveIntervalMs int `json:"keep_alive_interval"`
 }
 
 // effectiveTransport normalises an empty transport to the DNSTT-compat
@@ -169,6 +204,45 @@ func (c config) effectiveKeepAlive() time.Duration {
 	return vaydnsKeepAlive
 }
 
+// effectiveCongestionControl is the SlipStream QUIC congestion control:
+// "bbr" unless "dcubic" is configured.
+func (c config) effectiveCongestionControl() string {
+	if c.CongestionControl != "" {
+		return c.CongestionControl
+	}
+	return slipstreamDefaultCongestionControl
+}
+
+// effectiveKeepAliveIntervalMs is the SlipStream keep-alive interval in
+// milliseconds: 400 unless configured.
+func (c config) effectiveKeepAliveIntervalMs() int {
+	if c.KeepAliveIntervalMs != 0 {
+		return c.KeepAliveIntervalMs
+	}
+	return slipstreamDefaultKeepAliveMs
+}
+
+// decodeCertDER decodes a base64url-encoded DER certificate (the "cert"
+// config value) and parses it, so a bad pin is rejected at startup
+// instead of failing the first connection.
+func decodeCertDER(encoded string) ([]byte, error) {
+	value := strings.TrimSpace(encoded)
+	var raw []byte
+	var err error
+	for _, encoding := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding} {
+		if raw, err = encoding.DecodeString(value); err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return nil, errors.New("SlipStream cert must be base64url-encoded DER")
+	}
+	if _, err := x509.ParseCertificate(raw); err != nil {
+		return nil, errors.New("SlipStream cert is not a valid DER certificate")
+	}
+	return raw, nil
+}
+
 func defaults() config {
 	return config{
 		Listen:             dnsttDefaultListen,
@@ -217,7 +291,11 @@ func (c config) validate() error {
 	}
 	key, err := hex.DecodeString(strings.TrimSpace(c.PublicKey))
 	if err != nil || len(key) != 32 {
-		return errors.New("server public key must be 64 hex digits (32-byte Curve25519 key)")
+		// SlipStream has no server public key: the server is pinned with
+		// an optional certificate (config "cert") instead.
+		if c.effectiveTransport() != "slipstream" {
+			return errors.New("server public key must be 64 hex digits (32-byte Curve25519 key)")
+		}
 	}
 	if (c.Username == "") != (c.Password == "") || len(c.Username) > 255 || len(c.Password) > 255 {
 		return errors.New("SOCKS authentication needs both username and password, each at most 255 bytes")
@@ -226,11 +304,32 @@ func (c config) validate() error {
 		return err
 	}
 	switch c.effectiveTransport() {
-	case "dnstt", "vaydns":
+	case "dnstt", "vaydns", "slipstream":
 	default:
-		return errors.New("transport must be dnstt or vaydns")
+		return errors.New("transport must be dnstt, vaydns or slipstream")
 	}
-	if c.effectiveCompat() {
+	if c.effectiveTransport() == "slipstream" {
+		// The dnstt/vaydns wire fields do not apply to SlipStream and
+		// are ignored; only the SlipStream fields are validated.
+		if c.Cert != "" {
+			if _, err := decodeCertDER(c.Cert); err != nil {
+				return err
+			}
+		}
+		if c.Authoritative != "" {
+			if _, ok := normalizedResolver(c.Authoritative); !ok {
+				return errors.New("SlipStream authoritative server must be an IP address or IP:port")
+			}
+		}
+		switch c.CongestionControl {
+		case "", "bbr", "dcubic":
+		default:
+			return errors.New("SlipStream congestion control must be bbr or dcubic")
+		}
+		if c.KeepAliveIntervalMs != 0 && (c.KeepAliveIntervalMs < 1 || c.KeepAliveIntervalMs > 65535) {
+			return errors.New("SlipStream keep-alive interval must be between 1 and 65535 milliseconds")
+		}
+	} else if c.effectiveCompat() {
 		if c.RecordType != "" && c.RecordType != "txt" {
 			return errors.New("DNSTT-compat mode only supports txt records")
 		}
@@ -242,17 +341,19 @@ func (c config) validate() error {
 	} else if c.ClientIDSize != 0 && (c.ClientIDSize < 1 || c.ClientIDSize > 8) {
 		return errors.New("VayDNS client ID size must be between 1 and 8 bytes")
 	}
-	if c.MaxQnameLen != 0 && (c.MaxQnameLen < 64 || c.MaxQnameLen > 253) {
-		return errors.New("max QNAME length must be between 64 and 253")
-	}
-	if c.IdleTimeoutSeconds != 0 && (c.IdleTimeoutSeconds < 10 || c.IdleTimeoutSeconds > 300) {
-		return errors.New("idle timeout must be between 10 and 300 seconds")
-	}
-	if c.KeepaliveSeconds != 0 && (c.KeepaliveSeconds < 1 || c.KeepaliveSeconds > 60) {
-		return errors.New("keep-alive must be between 1 and 60 seconds")
-	}
-	if c.IdleTimeoutSeconds != 0 && c.KeepaliveSeconds != 0 && c.KeepaliveSeconds >= c.IdleTimeoutSeconds {
-		return errors.New("keep-alive must be shorter than the idle timeout")
+	if c.effectiveTransport() != "slipstream" {
+		if c.MaxQnameLen != 0 && (c.MaxQnameLen < 64 || c.MaxQnameLen > 253) {
+			return errors.New("max QNAME length must be between 64 and 253")
+		}
+		if c.IdleTimeoutSeconds != 0 && (c.IdleTimeoutSeconds < 10 || c.IdleTimeoutSeconds > 300) {
+			return errors.New("idle timeout must be between 10 and 300 seconds")
+		}
+		if c.KeepaliveSeconds != 0 && (c.KeepaliveSeconds < 1 || c.KeepaliveSeconds > 60) {
+			return errors.New("keep-alive must be between 1 and 60 seconds")
+		}
+		if c.IdleTimeoutSeconds != 0 && c.KeepaliveSeconds != 0 && c.KeepaliveSeconds >= c.IdleTimeoutSeconds {
+			return errors.New("keep-alive must be shorter than the idle timeout")
+		}
 	}
 	if c.DialTimeoutSeconds < 5 || c.DialTimeoutSeconds > 120 {
 		return errors.New("dial timeout must be between 5 and 120 seconds")
@@ -354,6 +455,197 @@ func decodePrivateKeyPEM(encoded string) ([]byte, error) {
 		}
 	}
 	return nil, errors.New("invalid base64 private key")
+}
+
+// --- SlipStream (Stage 3) ---
+//
+// slipstream-client is a prebuilt Rust binary shipped beside this wrapper
+// (see vendor/slipstream.json; Windows x64 only). Its TCP listener is a
+// PLAIN TCP port-forward, not SOCKS5: each accepted connection is one QUIC
+// stream, and the SOCKS5/SSH backend protocol is spoken OVER that stream.
+// So this wrapper dials the child's listener for every stream and reuses
+// the existing backend dialers (backendConfig.dialStream).
+
+// slipstreamClientCandidates are the file names looked for beside this
+// wrapper's executable, in order: the plain name the desktop runtime
+// extracts to <RuntimeDir>/helper/, then the platform name the Makefile
+// downloads into desktop/clients/.
+func slipstreamClientCandidates() []string {
+	exe := ""
+	if runtime.GOOS == "windows" {
+		exe = ".exe"
+	}
+	return []string{
+		"slipstream-client" + exe,
+		"slipstream-client-" + runtime.GOOS + "-" + runtime.GOARCH + exe,
+	}
+}
+
+// findSlipstreamClientIn returns the first candidate that exists and is
+// executable in dir. There is deliberately no build fallback here:
+// slipstream-client is Rust and cannot be built by this Go wrapper.
+func findSlipstreamClientIn(dir string) (string, error) {
+	for _, name := range slipstreamClientCandidates() {
+		candidate := filepath.Join(dir, name)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && isExecutableFile(info) {
+			return candidate, nil
+		}
+	}
+	return "", errors.New("slipstream-client helper not found beside the DNSTT wrapper; reinstall the app")
+}
+
+// isExecutableFile reports whether info is an executable helper. On
+// Windows, executability is by extension (candidates already end in
+// .exe), not by permission bits — a permission-bit check would reject
+// every file there.
+func isExecutableFile(info os.FileInfo) bool {
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return info.Mode().Perm()&0o111 != 0
+}
+
+func findSlipstreamClient() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", errors.New("slipstream-client helper location could not be determined")
+	}
+	return findSlipstreamClientIn(filepath.Dir(exe))
+}
+
+// writeCertPEMFile converts the base64url DER certificate from the config
+// into a PEM file (what slipstream-client --cert expects) with 0600
+// permissions. The caller removes the file when done.
+func writeCertPEMFile(encoded string) (string, error) {
+	der, err := decodeCertDER(encoded)
+	if err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp("", "slipstream-cert-*.pem")
+	if err != nil {
+		return "", errors.New("SlipStream certificate file could not be created")
+	}
+	defer f.Close()
+	if err := f.Chmod(0o600); err != nil {
+		_ = os.Remove(f.Name())
+		return "", errors.New("SlipStream certificate file could not be secured")
+	}
+	if err := pem.Encode(f, &pem.Block{Type: "CERTIFICATE", Bytes: der}); err != nil {
+		_ = os.Remove(f.Name())
+		return "", errors.New("SlipStream certificate file could not be written")
+	}
+	return f.Name(), nil
+}
+
+// pickFreeTCPPort reserves a free 127.0.0.1 port for the slipstream-client
+// listener. The listener is opened by the child right after start, so the
+// port is only briefly unbound.
+func pickFreeTCPPort() (int, error) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, errors.New("no free loopback port for the SlipStream client")
+	}
+	defer listener.Close()
+	addr, ok := listener.Addr().(*net.TCPAddr)
+	if !ok || addr.Port == 0 {
+		return 0, errors.New("no free loopback port for the SlipStream client")
+	}
+	return addr.Port, nil
+}
+
+// startSlipstreamClient launches the child and returns it. It deliberately
+// uses exec.Command, not CommandContext: the caller owns stopping (see
+// stopSlipstreamClient), so a context cancel gives the child 2s of grace
+// instead of killing it at once. The child logs to stderr so its output
+// cannot be mistaken for this wrapper's WD_* stdout protocol lines.
+func startSlipstreamClient(cfg config, clientPath string, port int, certPath string) (*exec.Cmd, error) {
+	resolvers := cfg.effectiveResolvers()
+	if len(resolvers) == 0 {
+		return nil, errors.New("SlipStream needs at least one resolver")
+	}
+	args := []string{
+		"--domain", cfg.Zone,
+		"--resolver", resolvers[0],
+		"--tcp-listen-host", "127.0.0.1",
+		"--tcp-listen-port", strconv.Itoa(port),
+		"--congestion-control", cfg.effectiveCongestionControl(),
+		"--keep-alive-interval", strconv.Itoa(cfg.effectiveKeepAliveIntervalMs()),
+	}
+	if cfg.Authoritative != "" {
+		if authoritative, ok := normalizedResolver(cfg.Authoritative); ok {
+			args = append(args, "--authoritative", authoritative)
+		}
+	}
+	if certPath != "" {
+		args = append(args, "--cert", certPath)
+	}
+	cmd := exec.Command(clientPath, args...)
+	cmd.Stdout = os.Stderr
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("slipstream-client could not be started: %w", err)
+	}
+	return cmd, nil
+}
+
+// stopSlipstreamClient stops a child started by startSlipstreamClient:
+// SIGTERM on non-Windows (a plain Kill on Windows, which has no graceful
+// console signal for the child), 2s of grace, then Kill. It waits until
+// the child has exited (childDone is closed by the Wait goroutine) or the
+// grace-plus-kill path has run. It is safe to call twice: childDone is a
+// closed channel, so a second call returns right away.
+func stopSlipstreamClient(cmd *exec.Cmd, childDone <-chan struct{}) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	if runtime.GOOS != "windows" {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+	}
+	select {
+	case <-childDone:
+	case <-time.After(2 * time.Second):
+		_ = cmd.Process.Kill()
+		<-childDone
+	}
+}
+
+// waitSlipstreamReady polls the child's plain TCP listener until it
+// accepts a connection (deadline 10s). Each probe dial opens one QUIC
+// stream and closes it right away; that is harmless.
+func waitSlipstreamReady(ctx context.Context, port int) error {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 200*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return errors.New("slipstream-client did not open its TCP listener within 10s")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// slipstreamDialer opens one TCP connection to the slipstream-client
+// listener per stream (one connection = one QUIC stream) and speaks the
+// configured backend protocol over it.
+type slipstreamDialer struct {
+	cfg  config
+	addr string
+}
+
+func (d *slipstreamDialer) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 30 * time.Second}
+	stream, err := dialer.DialContext(ctx, "tcp", d.addr)
+	if err != nil {
+		return nil, err
+	}
+	return d.cfg.Backend.dialStream(stream, network, address)
 }
 
 // buildTunnel establishes one VayDNS session using the documented
@@ -905,7 +1197,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	if *version {
-		fmt.Println(engineMarker + " 1.0.0; VayDNS v0.2.8 DNSTT-compat + VayDNS native")
+		fmt.Println(engineMarker + " 1.0.0; VayDNS v0.2.8 DNSTT-compat + VayDNS native; SlipStream v0.1.1 (prebuilt slipstream-client)")
 		return nil
 	}
 	if *configFile == "" || *resolverFile == "" || fs.NArg() != 0 {
@@ -935,9 +1227,20 @@ func run(ctx context.Context, args []string) error {
 	}
 	cfg.Resolvers = resolvers
 	if *scanOnly {
+		// The resolver scanner probes with the DNSTT server public key;
+		// SlipStream has no pubkey, so there is no probe design for it.
+		if cfg.effectiveTransport() == "slipstream" {
+			return errors.New("resolver scan is not supported for SlipStream profiles")
+		}
 		return scan(ctx, cfg, resolvers)
 	}
 	fmt.Println("WD_PROGRESS phase=session percent=90")
+	// SlipStream replaces the VayDNS tunnel manager: the child owns the
+	// tunnel, and dialing its plain TCP listener opens one QUIC stream
+	// per connection, over which the backend protocol is spoken.
+	if cfg.effectiveTransport() == "slipstream" {
+		return runSlipstream(ctx, cfg)
+	}
 	manager := newTunnelManager(cfg)
 	defer manager.close()
 	p := &localProxy{cfg: cfg, dial: manager.dial, manager: manager}
@@ -950,6 +1253,73 @@ func run(ctx context.Context, args []string) error {
 			return ctx.Err()
 		}
 		if err := probeBackend(ctx, manager.dial); err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+	listener, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return errors.New("local SOCKS port is unavailable; stop the other connection or choose another proxy port")
+	}
+	fmt.Println("DNSTT_READY authenticated=1 probe=1")
+	fmt.Println("WD_PROGRESS phase=connected percent=100")
+	return p.serve(ctx, listener)
+}
+
+// runSlipstream starts the slipstream-client child, waits for its TCP
+// listener, probes the backend through it, and then serves the same local
+// authenticated SOCKS5 listener as the DNSTT/VayDNS path. The child is
+// stopped (SIGTERM, 2s grace, Kill) when the context ends.
+func runSlipstream(ctx context.Context, cfg config) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	clientPath, err := findSlipstreamClient()
+	if err != nil {
+		return err
+	}
+	port, err := pickFreeTCPPort()
+	if err != nil {
+		return err
+	}
+	certPath := ""
+	if cfg.Cert != "" {
+		certPath, err = writeCertPEMFile(cfg.Cert)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(certPath)
+	}
+	cmd, err := startSlipstreamClient(cfg, clientPath, port, certPath)
+	if err != nil {
+		return err
+	}
+	childDone := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(childDone) }()
+	// A context cancel stops the child; the deferred stop covers any
+	// other exit path. stopSlipstreamClient is safe to call twice: the
+	// second call finds the closed childDone channel right away.
+	go func() {
+		<-ctx.Done()
+		stopSlipstreamClient(cmd, childDone)
+	}()
+	defer stopSlipstreamClient(cmd, childDone)
+	if err := waitSlipstreamReady(ctx, port); err != nil {
+		return err
+	}
+	dialer := &slipstreamDialer{cfg: cfg, addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
+	p := &localProxy{cfg: cfg, dial: dialer.dial, manager: nil}
+	go telemetry(ctx, p)
+	// Like DNSTT, only expose the local SOCKS listener after a backend
+	// probe succeeds through the tunnel.
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := probeBackend(ctx, dialer.dial); err == nil {
 			break
 		}
 		select {

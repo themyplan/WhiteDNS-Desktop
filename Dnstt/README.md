@@ -12,11 +12,12 @@ See `../vendor/dnstt.json`: VayDNS v0.2.8, commit
 `a0ff70110d5e96686ab8f4c8e1c44cd09be07a75`. The VayDNS license (CC0-1.0) is
 in `COPYING` and is copied into release packages as `licenses/DNSTT-LICENSE.txt`.
 
-## What Stage 2 exposes — and what it does not
+## What Stage 3 exposes — and what it does not
 
-- Transport is `dnstt` (DNSTT-compat, the default) or `vaydns`
-  (VayDNS-native). SlipStream, `masterdns` and any other transport are
-  rejected at import and at runtime.
+- Transport is `dnstt` (DNSTT-compat, the default), `vaydns`
+  (VayDNS-native) or `slipstream` (prebuilt slipstream-client child,
+  Windows x64 only). `masterdns` and any other transport are rejected at
+  import and at runtime.
 - Backend is `socks` or `ssh` only. No shadowsocks backend, no custom backend.
 - Wire values come from the config's transport mode (see the table below).
   The `dnstt*` constants in `main.go` are the DNSTT-compat preset; the
@@ -53,6 +54,33 @@ the other never complete the handshake, and the failure is silent — the
 helper just keeps probing. If a native profile never connects, check the
 server's mode first.
 
+## SlipStream
+
+`transport: "slipstream"` does not use the VayDNS library. The wrapper
+spawns the prebuilt `slipstream-client` beside its own executable (see
+`../vendor/slipstream.json`: Mygod/slipstream-rust v0.1.1, Windows x64
+only; upstream deprecated 2026-08-28) as a child process:
+
+- It picks a free `127.0.0.1` port, writes the certificate (if any) to a
+  0600 PEM file, starts the child with `--domain`, `--resolver` (first
+  effective resolver), `--tcp-listen-host 127.0.0.1`, `--tcp-listen-port`,
+  `--congestion-control`, `--keep-alive-interval` (and `--authoritative`
+  / `--cert` when set), polls the child's listener until it accepts (10s
+  deadline), then probes the backend through it before opening the local
+  SOCKS listener.
+- The child's TCP listener is a PLAIN TCP port-forward, not SOCKS5: each
+  accepted connection is one QUIC stream, and the SOCKS5/SSH backend
+  protocol is spoken OVER that stream (`backendConfig.dialStream` is
+  reused). There is no pubkey for SlipStream; `cert` is the optional
+  server leaf certificate as base64url DER (empty = no pinning).
+- Config fields: `cert`, `authoritative` (IP or IP:port),
+  `congestion_control` (`bbr` or `dcubic`, default `bbr`),
+  `keep_alive_interval` (milliseconds, 1–65535, default 400). The
+  dnstt/vaydns wire fields are ignored for this transport.
+- On stop the child gets SIGTERM (non-Windows), 2s of grace, then Kill.
+- `-scan-only` is rejected for SlipStream: the scanner probes with the
+  DNSTT server public key, which SlipStream does not have.
+
 ## Config
 
 JSON, `DisallowUnknownFields`, 64 KiB limit:
@@ -73,7 +101,11 @@ JSON, `DisallowUnknownFields`, 64 KiB limit:
   "clientid_size": 0,
   "max_qname_len": 0,
   "idle_timeout_seconds": 0,
-  "keepalive_seconds": 0
+  "keepalive_seconds": 0,
+  "cert": "",
+  "authoritative": "",
+  "congestion_control": "",
+  "keep_alive_interval": 0
 }
 ```
 
@@ -85,8 +117,11 @@ JSON, `DisallowUnknownFields`, 64 KiB limit:
   `user` plus `password` and/or `pk` are required; `pk` is the SSH private
   key as base64url-encoded PEM bytes.
 - `transport`: `dnstt` (DNSTT-compat, the default; empty means the same),
-  or `vaydns` (VayDNS-native). `dnstt_compat` forces the compat wire format
-  even in `vaydns` mode.
+  `vaydns` (VayDNS-native) or `slipstream` (prebuilt child process, see
+  above). `dnstt_compat` forces the compat wire format even in `vaydns`
+  mode.
+- `cert`, `authoritative`, `congestion_control`, `keep_alive_interval`:
+  SlipStream-only; ignored by the other transports (see above).
 - `record_type`: empty means `txt`. Compat mode accepts only `txt`; native
   mode accepts `txt`, `cname`, `a`, `aaaa`, `mx`, `ns`, `srv` — not `null`
   or `caa`.
@@ -109,6 +144,7 @@ dnstt-client -config <file> -resolvers <file> [-scan-only] [-version]
 `-scan-only` probes each resolver in the `-resolvers` file with the backend
 check (at most 8 workers) and emits `WD_SCAN event=valid|rejected` lines
 plus a final `WD_SCAN event=complete total=.. valid=.. rejected=..` line.
+It is rejected for SlipStream configs (no server public key to probe with).
 A line containing `STOP` on stdin stops the process.
 
 ## Build
@@ -129,4 +165,7 @@ go -C Dnstt test ./...
 `TestStage1ConfigDefaultsToCompatPreset` is the regression guard: a Stage 1
 config with no transport or wire fields must resolve to the exact
 DNSTT-compat preset. `TestCompatForcing` covers `vaydns` +
-`dnstt_compat=true` resolving to the same preset.
+`dnstt_compat=true` resolving to the same preset. The `TestSlipstream*`
+tests cover the SlipStream config (no pubkey, cert validation, congestion
+control / keep-alive bounds, JSON round-trip, child lookup and PEM
+conversion) and the `-scan-only` rejection.

@@ -25,8 +25,19 @@ Bundled discovery and range sampling remain disabled by default.
 
 The DNSTT engine uses the VayDNS client library, github.com/net2share/vaydns
 v0.2.8 (commit a0ff70110d5e96686ab8f4c8e1c44cd09be07a75), in DNSTT-compat mode
-(default) and VayDNS-native mode. SlipStream is not exposed. VayDNS is distributed under the CC0-1.0 license; its license text is
+(default) and VayDNS-native mode. VayDNS is distributed under the CC0-1.0 license; its license text is
 included in DNSTT-LICENSE.txt. Source: https://github.com/net2share/vaydns/tree/v0.2.8
+
+## SlipStream (DNSTT engine)
+
+The DNSTT engine also ships the prebuilt slipstream-client (Windows x64
+only), Mygod/slipstream-rust v0.1.1 (commit
+c7b265c11dd13d6dfd601bc81d54d61ee9bdde23), spawned as a child process by the
+DNSTT wrapper for SlipStream profiles. SlipStream is distributed under the
+Apache-2.0 license; its license text is included in
+SLIPSTREAM-LICENSE.txt. Source: https://github.com/Mygod/slipstream-rust/tree/v0.1.1
+Upstream is deprecated since 2026-08-28: Mygod stopped maintaining
+slipstream-rust and recommends MasterDNS.
 
 # Third-party data
 

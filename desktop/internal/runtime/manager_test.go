@@ -1504,6 +1504,42 @@ func TestEmbeddedCottenDNSReplacesPreviouslyExtractedCore(t *testing.T) {
 	}
 }
 
+func TestEmbeddedSlipstreamClientExtractedBesideDnsttWrapper(t *testing.T) {
+	tempDir := t.TempDir()
+	runtimeDir := filepath.Join(tempDir, "runtime")
+	manager := NewManager(Options{
+		RuntimeDir: runtimeDir,
+		EmbeddedClientsFS: fstest.MapFS{
+			"clients/slipstream-client-windows-amd64.exe": &fstest.MapFile{Data: []byte("fake-slipstream"), Mode: 0o755},
+		},
+	}, Callbacks{})
+	manager.extractEmbeddedSlipstreamClient()
+	exe := ""
+	if goruntime.GOOS == "windows" {
+		exe = ".exe"
+	}
+	got, err := os.ReadFile(filepath.Join(runtimeDir, "helper", "slipstream-client"+exe))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "fake-slipstream" {
+		t.Fatalf("slipstream client not extracted beside the wrapper: %q", got)
+	}
+}
+
+func TestEmbeddedSlipstreamClientMissingIsSilent(t *testing.T) {
+	manager := NewManager(Options{
+		RuntimeDir:        filepath.Join(t.TempDir(), "runtime"),
+		EmbeddedClientsFS: fstest.MapFS{},
+	}, Callbacks{})
+	// No embedded SlipStream client (non-Windows builds): must not panic
+	// and must not create anything.
+	manager.extractEmbeddedSlipstreamClient()
+	if _, err := os.Stat(filepath.Join(manager.options.RuntimeDir, "helper")); !os.IsNotExist(err) {
+		t.Fatalf("missing slipstream client created a helper directory: %v", err)
+	}
+}
+
 func TestCottenReadinessRequiresTunnelProofAndHonorsCancellation(t *testing.T) {
 	m := NewManager(Options{StartTimeout: 20 * time.Millisecond}, Callbacks{})
 	active := &activeProcess{done: make(chan struct{}), tunnelReady: make(chan struct{})}

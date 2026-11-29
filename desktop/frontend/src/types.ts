@@ -637,7 +637,9 @@ export interface SoarSettings {
 // Wire fields are 0/empty for the mode default; the wrapper resolves them
 // to the DNSTT-compat preset (TXT, 8-byte ClientID, 253-byte QNAME, 2m
 // idle, 10s keep-alive) or the VayDNS-native defaults (2-byte ClientID,
-// 101-byte QNAME, 10s idle, 2s keep-alive). SlipStream is not exposed.
+// 101-byte QNAME, 10s idle, 2s keep-alive). Stage 3 adds SlipStream
+// ("slipstream"): no server public key, no wire fields; the server is
+// pinned with an optional certificate (cert) instead.
 export interface DnsttSettings {
  backendType:string;
  backendUser?:string;
@@ -650,6 +652,10 @@ export interface DnsttSettings {
  maxQnameLen?:number;
  idleTimeoutSeconds?:number;
  keepaliveSeconds?:number;
+ cert?:string;
+ authoritative?:string;
+ congestionControl?:string;
+ keepAliveIntervalMs?:number;
 }
 export interface SubscriptionSource {
  url:string;remoteId:string;allowHttp:boolean;updatedAt:number;intervalHours:number;upload:number;download:number;total:number;expiresAt:number;

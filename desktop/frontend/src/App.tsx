@@ -1728,7 +1728,7 @@ function DashboardPage({
   const [proxyCountryLookup, setProxyCountryLookup] = useState<ProxyCountryLookupResult | null>(null);
   const [proxyCountryLookupRunning, setProxyCountryLookupRunning] = useState(false);
   const [proxyCountryRetry, setProxyCountryRetry] = useState(0);
-  const missingConnection = connectionDomains(selectedConnection).length === 0 || !selectedConnection?.encryptionKey.trim();
+  const missingConnection = connectionDomains(selectedConnection).length === 0 || (!isSlipstreamProfile(selectedConnection) && !selectedConnection?.encryptionKey.trim());
   const configuredResolverCount = resolverProfileCount(selectedResolver, validation);
   const missingResolvers = configuredResolverCount <= 0 || (!isFileBackedResolver(selectedResolver) && !validation.isValid);
   const connectDisabled = parallelRunning || (canStart && (missingConnection || missingResolvers));
@@ -2970,7 +2970,7 @@ function ConnectionsPage({
   const testRunRef = useRef(0);
   const runtimeBusy = state.runtime.status !== "disconnected" && state.runtime.status !== "failed";
   const missingDomain = connectionDomains(draft).length === 0;
-  const missingKey = !draft.encryptionKey.trim();
+  const missingKey = !isSlipstreamProfile(draft) && !draft.encryptionKey.trim();
   const isSubscription = /^https?:\/\//i.test(importText.trim());
   const isHTTPSubscription = /^http:\/\//i.test(importText.trim());
   const importDisabled = !importText.trim() || subscriptionBusy || (isSubscription && isProfileLocked) || (isHTTPSubscription && !allowHTTP);
@@ -3493,10 +3493,10 @@ function ConnectionsPage({
                         <div className="flex min-w-0 items-center gap-2">
                           <span className="truncate font-medium">{profile.name || "Connection"}</span>
                           <Badge variant="secondary" className="shrink-0 text-[10px] px-1.5">
-                            {profile.importType === "dnstt" && profile.dnsttSettings?.transport === "vaydns" ? "VayDNS" : importTypeLabel(profile.importType)}
+                            {profile.importType === "dnstt" && profile.dnsttSettings?.transport === "slipstream" ? "SlipStream" : profile.importType === "dnstt" && profile.dnsttSettings?.transport === "vaydns" ? "VayDNS" : importTypeLabel(profile.importType)}
                           </Badge>
                           <Badge variant="outline" className="shrink-0 text-[10px] px-1.5">
-                            {profile.importType === "soar" ? "ChaCha20-Poly1305" : profile.importType === "dnstt" ? "Noise NK" : encryptionMethodLabel(profile.encryptionMethod)}
+                            {profile.importType === "soar" ? "ChaCha20-Poly1305" : profile.importType === "dnstt" ? (profile.dnsttSettings?.transport === "slipstream" ? "QUIC" : "Noise NK") : encryptionMethodLabel(profile.encryptionMethod)}
                           </Badge>
                           {selectedProfile && (
                             <Badge variant="outline" className="shrink-0 text-[10px] px-1.5">
@@ -3558,7 +3558,7 @@ function ConnectionsPage({
         <DialogContent className="max-h-[calc(100svh-2rem)] grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden sm:max-w-4xl">
           <DialogHeader>
             <DialogTitle>{draft.id ? draft.name : "New connection"}</DialogTitle>
-            <DialogDescription>{draft.importType === "soar" ? "Lantern Soar DNS tunnel" : draft.importType === "dnstt" ? (draft.dnsttSettings?.transport === "vaydns" ? "VayDNS DNS tunnel (VayDNS native)" : "DNSTT DNS tunnel (VayDNS, DNSTT-compat)") : "DNS tunnel connection"}</DialogDescription>
+            <DialogDescription>{draft.importType === "soar" ? "Lantern Soar DNS tunnel" : draft.importType === "dnstt" ? (draft.dnsttSettings?.transport === "slipstream" ? "SlipStream DNS tunnel (Windows x64 only, no server public key)" : draft.dnsttSettings?.transport === "vaydns" ? "VayDNS DNS tunnel (VayDNS native)" : "DNSTT DNS tunnel (VayDNS, DNSTT-compat)") : "DNS tunnel connection"}</DialogDescription>
           </DialogHeader>
           <div className="min-h-0 overflow-y-auto pr-1">
             <FieldGroup className="grid gap-4 md:grid-cols-2">
@@ -3581,13 +3581,13 @@ function ConnectionsPage({
                 error={missingDomain ? "At least one DNS tunnel domain is required." : undefined}
                 className="min-h-28 font-mono text-sm md:col-span-2"
               />
-              <SecretField
+              {!isSlipstreamProfile(draft) && <SecretField
                 label={draft.importType === "soar" ? "Server public key (Ed25519, base64)" : draft.importType === "dnstt" ? "Server public key (DNSTT, 64 hex digits)" : "Encryption key"}
                 value={draft.encryptionKey}
                 onChange={(encryptionKey) => setDraft({ ...draft, encryptionKey })}
                 error={missingKey ? "Encryption key is required." : undefined}
                 revealable
-              />
+              />}
               {draft.importType !== "soar" && draft.importType !== "dnstt" && <SelectField
                 label={normalizeImportType(draft.importType) === "cottendns" ? "Normal-mode encryption" : "Encryption"}
                 description={normalizeImportType(draft.importType) === "cottendns"
@@ -7394,8 +7394,12 @@ function validatorStatusLabel(status: string, paused = false): string {
   }
 }
 
+function isSlipstreamProfile(profile: ConnectionProfile | null | undefined): boolean {
+  return profile?.importType === "dnstt" && profile?.dnsttSettings?.transport === "slipstream";
+}
+
 function isExportableConnection(profile: ConnectionProfile): boolean {
-  return Boolean(connectionDomains(profile).length && profile.encryptionKey.trim());
+  return Boolean(connectionDomains(profile).length && (isSlipstreamProfile(profile) || profile.encryptionKey.trim()));
 }
 
 function messageFromError(err: unknown): string {

@@ -13,7 +13,11 @@ import (
 // translated into DNSTT options; only the common local proxy settings are used.
 // Wire values come from the profile's transport mode (DnsttSettings): an
 // empty transport means DNSTT-compat, the compat preset from Dnstt/main.go.
-// No VayDNS/SlipStream option exists beyond the vaydns transport here.
+// SlipStream (Stage 3) renders its own keys (cert, authoritative,
+// congestion_control, keep_alive_interval) instead of the dnstt/vaydns wire
+// fields. The resolvers are not rendered here: like the other transports,
+// they travel in the -resolvers file the runtime writes from
+// BootstrapResolvers, and the wrapper reads them from there.
 func renderDnsttConfig(connection model.ConnectionProfile, runtime model.SettingsProfile) (string, error) {
 	if err := model.ValidateDnsttProfile(connection); err != nil {
 		return "", err
@@ -50,6 +54,12 @@ func renderDnsttConfig(connection model.ConnectionProfile, runtime model.Setting
 		MaxQnameLen        int      `json:"max_qname_len"`
 		IdleTimeoutSeconds int      `json:"idle_timeout_seconds"`
 		KeepaliveSeconds   int      `json:"keepalive_seconds"`
+		// SlipStream-only keys (Stage 3). Resolvers are not rendered:
+		// they travel in the -resolvers file (see the comment above).
+		Cert              string   `json:"cert"`
+		Authoritative     string   `json:"authoritative"`
+		CongestionControl string   `json:"congestion_control"`
+		KeepAliveMs       int      `json:"keep_alive_interval"`
 	}{
 		Zone:               connection.Domain,
 		Pubkey:             connection.EncryptionKey,
@@ -65,6 +75,10 @@ func renderDnsttConfig(connection model.ConnectionProfile, runtime model.Setting
 		MaxQnameLen:        settings.MaxQnameLen,
 		IdleTimeoutSeconds: settings.IdleTimeoutSeconds,
 		KeepaliveSeconds:   settings.KeepaliveSeconds,
+		Cert:               settings.Cert,
+		Authoritative:      settings.Authoritative,
+		CongestionControl:  settings.CongestionControl,
+		KeepAliveMs:        settings.KeepAliveIntervalMs,
 	}
 	cfg.Backend.Type = settings.BackendType
 	cfg.Backend.User = settings.BackendUser

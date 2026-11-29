@@ -1,0 +1,13 @@
+{
+  "repository": "https://github.com/Mygod/slipstream-rust",
+  "version": "v0.1.1",
+  "commit": "c7b265c11dd13d6dfd601bc81d54d61ee9bdde23",
+  "asset": "slipstream-windows-x86_64.zip",
+  "binary": "slipstream-client.exe",
+  "platform": "windows-amd64",
+  "zip_sha256": "7efc45bafab08aebacba10aa19562793de29dcd67e89f75ce8a3942b8da1e59e",
+  "zip_size_bytes": 5729772,
+  "exe_size_bytes": 6859264,
+  "license": "Apache-2.0",
+  "notes": "Prebuilt slipstream-client for Windows x64 only (Stage 3). Upstream is deprecated since 2026-08-28 (discussion #111): Mygod stopped maintaining slipstream-rust and recommends MasterDNS. No new version to track; this pin is final unless the project is revived. The wrapper (Dnstt/main.go) spawns this binary as a child process; it is never built from source."
+}

@@ -1,10 +1,15 @@
 package profiles
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"math/big"
 	"strings"
 	"testing"
+	"time"
 
 	"whitedns-desktop/internal/model"
 )
@@ -376,11 +381,124 @@ func TestDnsttJSONVaydnsLinkRoundTrips(t *testing.T) {
 	}
 }
 
-func TestDnsttTransportsSlipstreamAndMasterdnsStillRejected(t *testing.T) {
-	for _, transport := range []string{"slipstream", "masterdns"} {
-		link := "dnst://" + "t.example.com/" + transport + "/socks?pubkey=" + dnsttTestKey + "#Nope"
-		if _, err := ParseConnectionProfileImports(link, "resolver-custom", ""); err == nil {
-			t.Fatalf("dnstt transport %q accepted", transport)
-		}
+func TestDnsttTransportsMasterdnsStillRejected(t *testing.T) {
+	link := "dnst://" + "t.example.com/masterdns/socks?pubkey=" + dnsttTestKey + "#Nope"
+	if _, err := ParseConnectionProfileImports(link, "resolver-custom", ""); err == nil {
+		t.Fatal("dnstt transport \"masterdns\" accepted")
+	}
+}
+
+// slipstreamTestCert is a self-signed certificate as base64url DER, the
+// "cert" value of a SlipStream link.
+func slipstreamTestCert(t *testing.T) string {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(der)
+}
+
+func TestDnsttJSONSlipstreamLinkRoundTrips(t *testing.T) {
+	cert := slipstreamTestCert(t)
+	raw, err := json.Marshal(map[string]any{
+		"tag": "My Slipstream",
+		"transport": map[string]any{
+			"type": "slipstream", "domain": "s.example.com", "cert": cert,
+			"resolvers": []string{"203.0.113.10:53"}, "authoritative": false,
+			"congestion_control": "bbr", "keep_alive_interval": 400,
+		},
+		"backend": map[string]any{"type": "socks"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := "dnst://" + base64.RawURLEncoding.EncodeToString(raw)
+	profiles, err := ParseConnectionProfileImports(link, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(profiles) != 1 {
+		t.Fatalf("expected 1 profile, got %d", len(profiles))
+	}
+	profile := profiles[0]
+	if profile.EncryptionKey != "" {
+		t.Fatalf("slipstream profile stored a public key: %q", profile.EncryptionKey)
+	}
+	if len(profile.BootstrapResolvers) != 1 || profile.BootstrapResolvers[0] != "203.0.113.10:53" {
+		t.Fatalf("slipstream resolvers wrong: %v", profile.BootstrapResolvers)
+	}
+	settings := dnsttWireSettings(t, profile)
+	if settings.Transport != "slipstream" || settings.Cert != cert || settings.Authoritative != "" || settings.CongestionControl != "bbr" || settings.KeepAliveIntervalMs != 400 {
+		t.Fatalf("slipstream JSON link fields wrong: %+v", settings)
+	}
+	exported, err := ExportConnectionProfile(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(exported, "dnst://s.example.com/slipstream/") {
+		t.Fatalf("slipstream profile exported in human form: %q", exported)
+	}
+	again, err := ParseConnectionProfileImports(exported, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if roundTripped := dnsttWireSettings(t, again[0]); roundTripped != settings {
+		t.Fatalf("slipstream JSON round-trip lost fields: %+v != %+v", roundTripped, settings)
+	}
+	if len(again[0].BootstrapResolvers) != 1 || again[0].BootstrapResolvers[0] != "203.0.113.10:53" {
+		t.Fatalf("slipstream JSON round-trip lost resolvers: %v", again[0].BootstrapResolvers)
+	}
+}
+
+func TestDnsttHumanSlipstreamLinkRoundTrips(t *testing.T) {
+	cert := slipstreamTestCert(t)
+	link := "dnst://s.example.com/slipstream/socks?cert=" + cert + "&authoritative=203.0.113.10%3A53&congestion-control=dcubic&keep-alive-interval=1000#My%20Slipstream"
+	profiles, err := ParseConnectionProfileImports(link, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := dnsttWireSettings(t, profiles[0])
+	if settings.Transport != "slipstream" || settings.Cert != cert || settings.Authoritative != "203.0.113.10:53" || settings.CongestionControl != "dcubic" || settings.KeepAliveIntervalMs != 1000 {
+		t.Fatalf("slipstream human link fields wrong: %+v", settings)
+	}
+	if profiles[0].EncryptionKey != "" {
+		t.Fatalf("slipstream human link stored a public key: %q", profiles[0].EncryptionKey)
+	}
+}
+
+func TestDnsttSlipstreamLinkRejectsBadCertAndBadAuthoritative(t *testing.T) {
+	badCert := "dnst://s.example.com/slipstream/socks?cert=not-base64!!!#Nope"
+	if _, err := ParseConnectionProfileImports(badCert, "resolver-custom", ""); err == nil {
+		t.Fatal("slipstream link with an invalid cert accepted")
+	}
+	badAuthoritative := "dnst://s.example.com/slipstream/socks?authoritative=example.com#Nope"
+	if _, err := ParseConnectionProfileImports(badAuthoritative, "resolver-custom", ""); err == nil {
+		t.Fatal("slipstream link with a hostname authoritative server accepted")
+	}
+	badCC := "dnst://s.example.com/slipstream/socks?congestion-control=cubic#Nope"
+	if _, err := ParseConnectionProfileImports(badCC, "resolver-custom", ""); err == nil {
+		t.Fatal("slipstream link with congestion-control=cubic accepted")
+	}
+}
+
+func TestDnsttSlipstreamLinkNeedsNoPubkey(t *testing.T) {
+	// No pubkey at all: a plain slipstream link imports fine.
+	link := "dnst://s.example.com/slipstream/socks#My Slipstream"
+	profiles, err := ParseConnectionProfileImports(link, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profiles[0].DnsttSettings == nil || profiles[0].DnsttSettings.Transport != "slipstream" {
+		t.Fatalf("slipstream link did not import as slipstream: %+v", profiles[0].DnsttSettings)
 	}
 }

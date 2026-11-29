@@ -1,9 +1,15 @@
 package storm
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"math/big"
 	"strings"
 	"testing"
+	"time"
 
 	"whitedns-desktop/internal/model"
 )
@@ -101,5 +107,65 @@ func TestVaydnsProfileRendersWireFields(t *testing.T) {
 	}
 	if cfg.Transport != "vaydns" || cfg.DnsttCompat || cfg.RecordType != "cname" || cfg.ClientIDSize != 4 || cfg.MaxQnameLen != 120 || cfg.IdleTimeoutSeconds != 60 || cfg.KeepaliveSeconds != 5 {
 		t.Fatalf("vaydns wire fields lost in render: %+v", cfg)
+	}
+}
+
+func TestSlipstreamProfileRendersSlipstreamKeys(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := base64.RawURLEncoding.EncodeToString(der)
+	settings := model.DefaultDnsttSettings()
+	settings.Transport = "slipstream"
+	settings.Cert = cert
+	settings.Authoritative = "203.0.113.10:53"
+	settings.CongestionControl = "dcubic"
+	settings.KeepAliveIntervalMs = 1000
+	connection := model.ConnectionProfile{
+		Name:          "My Slipstream",
+		ImportType:    model.ImportTypeDnstt,
+		Domain:        "s.example.com",
+		Domains:       []string{"s.example.com"},
+		EncryptionKey: "",
+		DnsttSettings: &settings,
+	}
+	raw, err := renderDnsttConfig(connection, model.DefaultDnsttSettingsProfile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Transport          string `json:"transport"`
+		Pubkey             string `json:"pubkey"`
+		RecordType         string `json:"record_type"`
+		ClientIDSize       int    `json:"clientid_size"`
+		MaxQnameLen        int    `json:"max_qname_len"`
+		IdleTimeoutSeconds int    `json:"idle_timeout_seconds"`
+		KeepaliveSeconds   int    `json:"keepalive_seconds"`
+		Cert               string `json:"cert"`
+		Authoritative      string `json:"authoritative"`
+		CongestionControl  string `json:"congestion_control"`
+		KeepAliveMs        int    `json:"keep_alive_interval"`
+	}
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Transport != "slipstream" || cfg.Pubkey != "" {
+		t.Fatalf("slipstream profile rendered wrong transport/pubkey: %+v", cfg)
+	}
+	if cfg.Cert != cert || cfg.Authoritative != "203.0.113.10:53" || cfg.CongestionControl != "dcubic" || cfg.KeepAliveMs != 1000 {
+		t.Fatalf("slipstream keys lost in render: %+v", cfg)
+	}
+	if cfg.RecordType != "" || cfg.ClientIDSize != 0 || cfg.MaxQnameLen != 0 || cfg.IdleTimeoutSeconds != 0 || cfg.KeepaliveSeconds != 0 {
+		t.Fatalf("slipstream profile rendered dnstt/vaydns wire fields: %+v", cfg)
 	}
 }

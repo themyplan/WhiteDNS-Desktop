@@ -1,7 +1,14 @@
 package main
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -185,14 +192,18 @@ func TestEffectiveResolversFallBackToPublicResolvers(t *testing.T) {
 }
 
 func TestTransportAcceptedAndRejected(t *testing.T) {
-	for _, transport := range []string{"", "dnstt", "vaydns"} {
+	for _, transport := range []string{"", "dnstt", "vaydns", "slipstream"} {
 		cfg := validConfig()
 		cfg.Transport = transport
+		if transport == "slipstream" {
+			// SlipStream has no server public key.
+			cfg.PublicKey = ""
+		}
 		if err := cfg.validate(); err != nil {
 			t.Fatalf("transport %q rejected: %v", transport, err)
 		}
 	}
-	for _, transport := range []string{"slipstream", "masterdns", "vaydns-native", "DNSTT", "VayDNS"} {
+	for _, transport := range []string{"masterdns", "vaydns-native", "DNSTT", "VayDNS"} {
 		cfg := validConfig()
 		cfg.Transport = transport
 		if err := cfg.validate(); err == nil {
@@ -415,5 +426,209 @@ func TestCompatForcingRejectsNonCompatWireValues(t *testing.T) {
 	cfg.ClientIDSize = 2
 	if err := cfg.validate(); err == nil {
 		t.Fatal("vaydns + dnstt_compat=true + clientid-size=2 accepted")
+	}
+}
+
+// --- SlipStream (Stage 3) ---
+
+func slipstreamConfig() config {
+	cfg := validConfig()
+	cfg.Transport = "slipstream"
+	cfg.PublicKey = "" // SlipStream has no server public key.
+	return cfg
+}
+
+// testCertDER returns a self-signed certificate as base64url-encoded DER.
+func testCertDER(t *testing.T) string {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(der)
+}
+
+func TestSlipstreamConfigPassesWithoutPubkey(t *testing.T) {
+	if err := slipstreamConfig().validate(); err != nil {
+		t.Fatal(err)
+	}
+	// The dnstt/vaydns wire fields do not apply to SlipStream and are
+	// ignored, not rejected.
+	cfg := slipstreamConfig()
+	cfg.RecordType = "cname"
+	cfg.ClientIDSize = 2
+	cfg.MaxQnameLen = 120
+	cfg.IdleTimeoutSeconds = 60
+	cfg.KeepaliveSeconds = 5
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("slipstream with dnstt wire fields rejected: %v", err)
+	}
+}
+
+func TestSlipstreamDefaults(t *testing.T) {
+	cfg := slipstreamConfig()
+	if cfg.effectiveCongestionControl() != "bbr" || cfg.effectiveKeepAliveIntervalMs() != 400 {
+		t.Fatalf("slipstream defaults wrong: congestion=%q keepalive=%dms", cfg.effectiveCongestionControl(), cfg.effectiveKeepAliveIntervalMs())
+	}
+	cfg.CongestionControl = "dcubic"
+	cfg.KeepAliveIntervalMs = 1000
+	if cfg.effectiveCongestionControl() != "dcubic" || cfg.effectiveKeepAliveIntervalMs() != 1000 {
+		t.Fatalf("slipstream explicit values not honoured: congestion=%q keepalive=%dms", cfg.effectiveCongestionControl(), cfg.effectiveKeepAliveIntervalMs())
+	}
+}
+
+func TestSlipstreamCertValidation(t *testing.T) {
+	cfg := slipstreamConfig()
+	cfg.Cert = testCertDER(t)
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("slipstream with a valid DER cert rejected: %v", err)
+	}
+	for _, cert := range []string{"not-base64!!!", base64.RawURLEncoding.EncodeToString([]byte("not a certificate"))} {
+		cfg := slipstreamConfig()
+		cfg.Cert = cert
+		if err := cfg.validate(); err == nil {
+			t.Fatalf("slipstream cert %q accepted", cert)
+		}
+	}
+}
+
+func TestSlipstreamCongestionControlAndKeepAliveBounds(t *testing.T) {
+	for _, cc := range []string{"", "bbr", "dcubic"} {
+		cfg := slipstreamConfig()
+		cfg.CongestionControl = cc
+		if err := cfg.validate(); err != nil {
+			t.Fatalf("slipstream congestion control %q rejected: %v", cc, err)
+		}
+	}
+	for _, cc := range []string{"cubic", "BBR"} {
+		cfg := slipstreamConfig()
+		cfg.CongestionControl = cc
+		if err := cfg.validate(); err == nil {
+			t.Fatalf("slipstream congestion control %q accepted", cc)
+		}
+	}
+	for _, ms := range []int{0, 1, 400, 65535} {
+		cfg := slipstreamConfig()
+		cfg.KeepAliveIntervalMs = ms
+		if err := cfg.validate(); err != nil {
+			t.Fatalf("slipstream keep-alive %dms rejected: %v", ms, err)
+		}
+	}
+	for _, ms := range []int{-1, 65536} {
+		cfg := slipstreamConfig()
+		cfg.KeepAliveIntervalMs = ms
+		if err := cfg.validate(); err == nil {
+			t.Fatalf("slipstream keep-alive %dms accepted", ms)
+		}
+	}
+}
+
+func TestSlipstreamAuthoritativeMustBeIP(t *testing.T) {
+	for _, authoritative := range []string{"203.0.113.10:53", "203.0.113.10"} {
+		cfg := slipstreamConfig()
+		cfg.Authoritative = authoritative
+		if err := cfg.validate(); err != nil {
+			t.Fatalf("slipstream authoritative %q rejected: %v", authoritative, err)
+		}
+	}
+	for _, authoritative := range []string{"example.com", "203.0.113.10:0", "203.0.113.10:99999"} {
+		cfg := slipstreamConfig()
+		cfg.Authoritative = authoritative
+		if err := cfg.validate(); err == nil {
+			t.Fatalf("slipstream authoritative %q accepted", authoritative)
+		}
+	}
+}
+
+func TestSlipstreamJSONConfigRoundTrips(t *testing.T) {
+	cert := testCertDER(t)
+	raw := `{"zone":"s.example.com","backend":{"type":"socks"},"listen":"127.0.0.1:10887","dial_timeout_seconds":90,"transport":"slipstream","cert":"` + cert + `","authoritative":"203.0.113.10:53","congestion_control":"dcubic","keep_alive_interval":1000}`
+	cfg := defaults()
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.effectiveTransport() != "slipstream" || cfg.Cert != cert || cfg.Authoritative != "203.0.113.10:53" || cfg.effectiveCongestionControl() != "dcubic" || cfg.effectiveKeepAliveIntervalMs() != 1000 {
+		t.Fatalf("slipstream JSON fields lost: %+v", cfg)
+	}
+}
+
+func TestFindSlipstreamClientIn(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := findSlipstreamClientIn(dir); err == nil {
+		t.Fatal("slipstream client found in an empty directory")
+	}
+	name := slipstreamClientCandidates()[0]
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("fake"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	found, err := findSlipstreamClientIn(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(found) != name {
+		t.Fatalf("wrong slipstream client found: %s", found)
+	}
+	// A non-executable file is not a usable helper.
+	dir2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir2, name), []byte("fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := findSlipstreamClientIn(dir2); err == nil {
+		t.Fatal("non-executable slipstream client accepted")
+	}
+}
+
+func TestWriteCertPEMFile(t *testing.T) {
+	path, err := writeCertPEMFile(testCertDER(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(path)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("cert PEM permissions are %o, want 0600", info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil || block.Type != "CERTIFICATE" {
+		t.Fatal("cert PEM did not decode as a CERTIFICATE block")
+	}
+	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+		t.Fatalf("cert PEM is not a valid certificate: %v", err)
+	}
+	if _, err := writeCertPEMFile("not-base64!!!"); err == nil {
+		t.Fatal("invalid cert accepted for PEM conversion")
+	}
+}
+
+func TestSlipstreamScanOnlyRejected(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.json")
+	_ = os.WriteFile(cfgFile, []byte(`{"zone":"s.example.com","backend":{"type":"socks"},"listen":"127.0.0.1:10887","dial_timeout_seconds":90,"transport":"slipstream"}`), 0o600)
+	resolversFile := filepath.Join(dir, "resolvers")
+	_ = os.WriteFile(resolversFile, []byte("1.1.1.1\n"), 0o600)
+	err := run(context.Background(), []string{"-config", cfgFile, "-resolvers", resolversFile, "-scan-only"})
+	if err == nil || !strings.Contains(err.Error(), "not supported for SlipStream") {
+		t.Fatalf("slipstream -scan-only did not fail as expected: %v", err)
 	}
 }

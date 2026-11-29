@@ -590,6 +590,14 @@ func (m *Manager) resolveBinaryForEngine(ctx context.Context, engine string) (st
 		}
 	}
 	if candidate, ok := m.extractEmbeddedClientForEngine(name, engine); ok {
+		// The DNSTT wrapper runs slipstream-client as a child for
+		// SlipStream profiles; the prebuilt binary must sit beside
+		// the wrapper in the helper directory (see
+		// extractEmbeddedSlipstreamClient). Best-effort: non-Windows
+		// builds embed no SlipStream client.
+		if engine == model.ImportTypeDnstt {
+			m.extractEmbeddedSlipstreamClient()
+		}
 		return candidate, nil
 	}
 
@@ -622,6 +630,12 @@ func (m *Manager) resolveBinaryForEngine(ctx context.Context, engine string) (st
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("failed to build MasterDNS helper: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	if engine == model.ImportTypeDnstt {
+		// Same SlipStream extraction as for the embedded wrapper above.
+		// Note this only builds the Go wrapper: slipstream-client itself
+		// is a prebuilt Rust binary and is never built from source here.
+		m.extractEmbeddedSlipstreamClient()
 	}
 	return out, nil
 }
@@ -669,6 +683,33 @@ func (m *Manager) extractEmbeddedClientForEngine(name string, engine string) (st
 		}
 	}
 	return "", false
+}
+
+// extractEmbeddedSlipstreamClient copies the embedded prebuilt
+// slipstream-client beside the extracted DNSTT wrapper in
+// <RuntimeDir>/helper/, so the wrapper finds it as a child process (see
+// findSlipstreamClientIn in Dnstt/main.go). It is best-effort and silent:
+// non-Windows builds embed no SlipStream client, and a missing embedded
+// file simply means SlipStream profiles cannot start (the wrapper then
+// reports a clear "helper not found" error). There is deliberately no
+// go-build fallback: slipstream-client is Rust and cannot be built here.
+func (m *Manager) extractEmbeddedSlipstreamClient() {
+	if m.options.EmbeddedClientsFS == nil || m.options.RuntimeDir == "" {
+		return
+	}
+	raw, err := fs.ReadFile(m.options.EmbeddedClientsFS, "clients/slipstream-client-windows-amd64.exe")
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	exe := ""
+	if goruntime.GOOS == "windows" {
+		exe = ".exe"
+	}
+	out := filepath.Join(m.options.RuntimeDir, "helper", "slipstream-client"+exe)
+	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+		return
+	}
+	_ = os.WriteFile(out, raw, 0o755)
 }
 
 func (m *Manager) extractEmbeddedXray(name string) (string, bool) {

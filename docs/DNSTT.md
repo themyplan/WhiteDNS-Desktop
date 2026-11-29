@@ -1,4 +1,4 @@
-# DNSTT (Stage 2)
+# DNSTT (Stage 3)
 
 DNSTT carries TCP inside DNS queries and answers. The client sends queries
 for names under a domain you control, through public DNS resolvers, and the
@@ -6,10 +6,11 @@ DNSTT server answers them. Traffic runs over KCP for reliability, Noise for
 encryption, and smux so many connections share one tunnel. TCP only; UDP is
 not supported.
 
-This is Stage 2. It adds the VayDNS-native transport mode to the DNSTT
-engine from Stage 1, reusing the same wrapper, library, import type and
-profile key. Stage 1 added DNSTT as a fourth desktop engine next to
-MasterDNS, CottenDNS and Soar, mirroring how Soar was added in 1.3.1.
+This is Stage 3. It adds the SlipStream transport mode to the DNSTT engine
+from Stages 1–2, reusing the same wrapper, import type and profile key.
+Stage 2 added the VayDNS-native transport mode; Stage 1 added DNSTT as a
+fourth desktop engine next to MasterDNS, CottenDNS and Soar, mirroring how
+Soar was added in 1.3.1.
 
 ## Choice
 
@@ -30,12 +31,14 @@ CI (`dnstt-client-target`).
 
 ## What is exposed — and what is NOT (gating)
 
-Stage 2 exposes two transports and two backends:
+Stage 3 exposes three transports and two backends:
 
-- Transport: `dnstt` (DNSTT-compat, the default) or `vaydns`
-  (VayDNS-native). SlipStream and `masterdns` transports are rejected at
-  import with a clear error.
+- Transport: `dnstt` (DNSTT-compat, the default), `vaydns`
+  (VayDNS-native) or `slipstream` (SlipStream, Windows x64 only — see
+  "SlipStream mode" below). `masterdns` is rejected at import.
 - Backend: `socks` or `ssh` only. No shadowsocks backend, no custom backend.
+  (Shadowsocks was left out: the SlipStream server speaks SOCKS5/SSH over
+  the tunnel stream, and adding a shadowsocks dialer was not trivial.)
 - Wire values come from the profile's transport mode (see
   "VayDNS-native mode" below). There are no max_num_labels, RPS,
   certificate or congestion controls in the config, the profile, or the UI.
@@ -128,6 +131,72 @@ dnst://eyJ0YWciOiJNeSBETlNUVCBTU0giLCJ0cmFuc3BvcnQiOnsidHlwZSI6ImRuc3R0IiwiZG9tY
 A profile that carries an SSH private key (`pk`, base64url-encoded PEM) is
 always exported in the JSON form, because the human form has no slot for it.
 
+## SlipStream mode
+
+`slipstream` is a third transport in the same wrapper and profile, but it
+does **not** use the VayDNS library: the wrapper spawns the prebuilt
+`slipstream-client` (Rust) as a child process and talks to it over a local
+plain TCP port.
+
+- **Pin:** `vendor/slipstream.json` — Mygod/slipstream-rust v0.1.1, commit
+  `c7b265c11dd13d6dfd601bc81d54d61ee9bdde23`, release asset
+  `slipstream-windows-x86_64.zip` (5,729,772 bytes, SHA-256
+  `7efc45bafab08aebacba10aa19562793de29dcd67e89f75ce8a3942b8da1e59e`).
+  License: Apache-2.0, in `vendor/licenses/SlipStream-LICENSE.txt`,
+  distributed as `licenses/SLIPSTREAM-LICENSE.txt`.
+- **Upstream is deprecated.** Mygod stopped maintaining slipstream-rust on
+  2026-08-28 (discussion #111) and recommends MasterDNS instead. There is
+  no new version to track; this pin is final unless the project is revived.
+- **Windows x64 only.** The fork builds Windows on macOS runners and Rust
+  MSVC cannot build there, so the client is downloaded prebuilt (Option A)
+  by `slipstream-client-target` in `desktop/Makefile`, gated to
+  `windows/amd64` (a no-op elsewhere, so Linux/macOS builds are unaffected).
+  There is no Rust toolchain step, no windows-2025 build job, and no
+  windows-arm64 build. `desktop/scripts/verify-slipstream-package.py`
+  checks the downloaded client (size, marker string) and that the desktop
+  app embeds it.
+- **No server public key.** SlipStream has no pubkey: the profile stores no
+  `encryptionKey`, and the server is pinned with an optional certificate
+  instead (`cert`, base64url-encoded DER; empty means no pinning, and the
+  client warns that this allows MITM). The dnstt/vaydns wire fields
+  (record type, client ID, QNAME, idle timeout, keep-alive seconds) do not
+  apply and are ignored.
+- **SlipStream fields** (`0`/empty = default): `cert` (optional pin),
+  `authoritative` (optional authoritative DNS server, IP or IP:port),
+  `congestion_control` (`bbr` or `dcubic`, default `bbr`),
+  `keep_alive_interval` (milliseconds, 1–65535, default 400). Resolvers
+  come from the profile resolvers, as for the other transports.
+- **How it runs.** The wrapper picks a free `127.0.0.1` port, writes the
+  certificate (if any) to a 0600 PEM file, starts
+  `slipstream-client --domain <domain> --resolver <first resolver>
+  [--authoritative <IP:port>] --tcp-listen-host 127.0.0.1
+  --tcp-listen-port <port> [--cert <pem>] --congestion-control
+  <bbr|dcubic> --keep-alive-interval <ms>` as a child, polls its listener
+  until it accepts (10s deadline), then opens its own authenticated SOCKS5
+  listener only after a backend probe succeeds — the same
+  `DNSTT_READY authenticated=1 probe=1` flow as DNSTT. **The child's TCP
+  listener is a plain TCP port-forward, not SOCKS5**: each accepted
+  connection is one QUIC stream, and the SOCKS5/SSH backend protocol is
+  spoken over that stream. Do not point the desktop proxy at the child
+  expecting SOCKS5. On stop the child gets SIGTERM (non-Windows), 2s of
+  grace, then Kill. The runtime extracts the embedded client beside the
+  wrapper in `<RuntimeDir>/helper/`; there is no go-build fallback for it
+  (it is Rust and cannot be built by the Go wrapper).
+- **Link forms** (JSON is canonical; the human form only carries the same
+  fields as query parameters):
+
+```
+dnst://<base64url JSON {"tag", "transport":{"type":"slipstream","domain":"s.example.com","cert":"<base64url DER>","resolvers":["203.0.113.10:53"],"authoritative":false,"congestion_control":"bbr","keep_alive_interval":400}, "backend":{"type":"socks"}, "tag":"My Slipstream"}>
+dnst://s.example.com/slipstream/socks?cert=<base64url DER>&authoritative=203.0.113.10:53&congestion-control=dcubic&keep-alive-interval=1000#My Slipstream
+```
+
+`authoritative` in the JSON form accepts a string (IP or IP:port) or
+`false` (absent). SlipStream profiles are always exported in the JSON
+form. `slipnet://` (SlipNet v2 pipe format) and `slipnet-bundle-enc://`
+are **not** implemented. The DNSTT resolver scanner does **not** support
+SlipStream (no pubkey — it would need a new probe design); `-scan-only`
+with a SlipStream config fails with a clear error.
+
 ## Profile fields
 
 - One tunnel domain (at most 45 characters, lowercase ASCII).
@@ -136,11 +205,13 @@ always exported in the JSON form, because the human form has no slot for it.
 - `encryptionMethod`: always `0`.
 - `dnsttSettings`: backend type (`socks` or `ssh`) plus backend credentials
   (SOCKS user/password, or SSH user plus password and/or private key), and
-  the transport mode: `transport` (`dnstt` or `vaydns`, empty means
-  `dnstt`), `dnsttCompat`, `recordType`, `clientIdSize`, `maxQnameLen`,
-  `idleTimeoutSeconds`, `keepaliveSeconds` (`0`/empty = mode default; see
-  the table above). Stored Stage 1 profiles have none of the new keys and
-  keep working as DNSTT-compat; no storage migration.
+  the transport mode: `transport` (`dnstt`, `vaydns` or `slipstream`,
+  empty means `dnstt`), `dnsttCompat`, `recordType`, `clientIdSize`,
+  `maxQnameLen`, `idleTimeoutSeconds`, `keepaliveSeconds` (`0`/empty =
+  mode default; see the table above) for dnstt/vaydns, and `cert`,
+  `authoritative`, `congestionControl`, `keepAliveIntervalMs` for
+  SlipStream (see "SlipStream mode"). Stored Stage 1 profiles have none of
+  the new keys and keep working as DNSTT-compat; no storage migration.
 - `bootstrapResolvers`: default `["1.1.1.1"]`; a managed resolver profile is
   attached on import, like Soar.
 - Settings preset: `settings-dnstt-preset`, "DNSTT proxy" (JSON only — TOML
@@ -162,7 +233,8 @@ always exported in the JSON form, because the human form has no slot for it.
 - Resolver chain: profile resolvers, then system resolvers, then the
   fallbacks `8.8.8.8:53` and `1.1.1.1:53`.
 - Scanner: at most 8 workers, pause is not supported, cancel is available.
-  Each resolver is probed with the backend check.
+  Each resolver is probed with the backend check. SlipStream profiles
+  cannot be scanned (see "SlipStream mode").
 - Parallel preset tests do not apply to DNSTT (same rejection as Soar).
 
 ## Regression guard
@@ -174,4 +246,8 @@ wrapper config resolves to `DnsttCompat=true`, TXT, 8-byte ClientID,
 253-byte QNAME, 2m idle, 10s keep-alive) and
 `TestStage1ProfileRendersCompatPreset` in
 `desktop/internal/storm/dnstt_config_test.go` (the desktop renders
-transport `dnstt` with every wire field at its zero/default).
+transport `dnstt` with every wire field at its zero/default). SlipStream is
+guarded the same way: `TestSlipstreamConfigPassesWithoutPubkey`,
+`TestSlipstreamJSONConfigRoundTrips` and
+`TestSlipstreamProfileRendersSlipstreamKeys` cover the wrapper config, the
+link round-trip (JSON form) and the desktop render.
