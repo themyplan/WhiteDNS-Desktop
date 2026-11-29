@@ -139,6 +139,10 @@ func (a *App) StartParallelTest(presetIDs []string) (model.ParallelTestState, er
 		a.mu.Unlock()
 		return a.GetParallelTestState(), fmt.Errorf("MasterDNS preset tests do not apply to Soar; use Soar tuning in the connection profile")
 	}
+	if selected, ok := storm.SelectedConnection(baseState); ok && selected.ImportType == model.ImportTypeDnstt {
+		a.mu.Unlock()
+		return a.GetParallelTestState(), fmt.Errorf("MasterDNS preset tests do not apply to DNSTT; DNSTT is slow and the first connection takes many seconds")
+	}
 	if _, err := storm.BuildLaunchConfig(baseState); err != nil {
 		a.mu.Unlock()
 		return a.GetParallelTestState(), err

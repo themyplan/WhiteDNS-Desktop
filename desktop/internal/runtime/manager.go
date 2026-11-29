@@ -40,6 +40,8 @@ type Options struct {
 	BinaryPath               string
 	SoarBinaryPath           string
 	SoarSource               string
+	DnsttBinaryPath          string
+	DnsttSource              string
 	CottenDNSBinaryPath      string
 	XrayBinaryPath           string
 	XrayCoresDir             string
@@ -559,6 +561,10 @@ func (m *Manager) resolveBinaryForEngine(ctx context.Context, engine string) (st
 		binaryOverride = m.options.SoarBinaryPath
 		sourceDir = strings.TrimSpace(m.options.SoarSource)
 	}
+	if engine == model.ImportTypeDnstt {
+		binaryOverride = m.options.DnsttBinaryPath
+		sourceDir = strings.TrimSpace(m.options.DnsttSource)
+	}
 	if binaryOverride != "" {
 		if isExecutableFile(binaryOverride) {
 			return binaryOverride, nil
@@ -584,6 +590,14 @@ func (m *Manager) resolveBinaryForEngine(ctx context.Context, engine string) (st
 		}
 	}
 	if candidate, ok := m.extractEmbeddedClientForEngine(name, engine); ok {
+		// The DNSTT wrapper runs slipstream-client as a child for
+		// SlipStream profiles; the prebuilt binary must sit beside
+		// the wrapper in the helper directory (see
+		// extractEmbeddedSlipstreamClient). Best-effort: non-Windows
+		// builds embed no SlipStream client.
+		if engine == model.ImportTypeDnstt {
+			m.extractEmbeddedSlipstreamClient()
+		}
 		return candidate, nil
 	}
 
@@ -607,7 +621,7 @@ func (m *Manager) resolveBinaryForEngine(ctx context.Context, engine string) (st
 	defer cancel()
 	m.log("Building " + engineName + " helper from source")
 	pkg := "./cmd/client"
-	if engine == model.ImportTypeSoar {
+	if engine == model.ImportTypeSoar || engine == model.ImportTypeDnstt {
 		pkg = "."
 	}
 	cmd := exec.CommandContext(buildCtx, "go", "build", "-buildvcs=false", "-o", out, pkg)
@@ -616,6 +630,12 @@ func (m *Manager) resolveBinaryForEngine(ctx context.Context, engine string) (st
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("failed to build MasterDNS helper: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	if engine == model.ImportTypeDnstt {
+		// Same SlipStream extraction as for the embedded wrapper above.
+		// Note this only builds the Go wrapper: slipstream-client itself
+		// is a prebuilt Rust binary and is never built from source here.
+		m.extractEmbeddedSlipstreamClient()
 	}
 	return out, nil
 }
@@ -663,6 +683,33 @@ func (m *Manager) extractEmbeddedClientForEngine(name string, engine string) (st
 		}
 	}
 	return "", false
+}
+
+// extractEmbeddedSlipstreamClient copies the embedded prebuilt
+// slipstream-client beside the extracted DNSTT wrapper in
+// <RuntimeDir>/helper/, so the wrapper finds it as a child process (see
+// findSlipstreamClientIn in Dnstt/main.go). It is best-effort and silent:
+// non-Windows builds embed no SlipStream client, and a missing embedded
+// file simply means SlipStream profiles cannot start (the wrapper then
+// reports a clear "helper not found" error). There is deliberately no
+// go-build fallback: slipstream-client is Rust and cannot be built here.
+func (m *Manager) extractEmbeddedSlipstreamClient() {
+	if m.options.EmbeddedClientsFS == nil || m.options.RuntimeDir == "" {
+		return
+	}
+	raw, err := fs.ReadFile(m.options.EmbeddedClientsFS, "clients/slipstream-client-windows-amd64.exe")
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	exe := ""
+	if goruntime.GOOS == "windows" {
+		exe = ".exe"
+	}
+	out := filepath.Join(m.options.RuntimeDir, "helper", "slipstream-client"+exe)
+	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+		return
+	}
+	_ = os.WriteFile(out, raw, 0o755)
 }
 
 func (m *Manager) extractEmbeddedXray(name string) (string, bool) {
@@ -1777,6 +1824,10 @@ func findClientBinaryInDirForEngine(dir string, engine string) (string, bool) {
 			if !strings.Contains(lower, "soar") {
 				continue
 			}
+		} else if normalizeDNSEngine(engine) == model.ImportTypeDnstt {
+			if !strings.Contains(lower, "dnstt") {
+				continue
+			}
 		} else if !strings.Contains(lower, "masterdns") && !strings.Contains(lower, "masterdnsvpn") {
 			continue
 		}
@@ -1830,6 +1881,9 @@ func helperPlatformNameForEngine(engine string) string {
 	if normalizeDNSEngine(engine) == model.ImportTypeSoar {
 		prefix = "soar-client-"
 	}
+	if normalizeDNSEngine(engine) == model.ImportTypeDnstt {
+		prefix = "dnstt-client-"
+	}
 	name := prefix + goruntime.GOOS + "-" + goruntime.GOARCH
 	if goruntime.GOOS == "windows" {
 		name += ".exe"
@@ -1871,6 +1925,9 @@ func helperNameCandidatesForEngine(engine string) []string {
 	if engine == model.ImportTypeSoar {
 		return []string{platformName, "soar-client" + exe}
 	}
+	if engine == model.ImportTypeDnstt {
+		return []string{platformName, "dnstt-client" + exe}
+	}
 	if engine == model.ImportTypeCottenDNS {
 		return []string{
 			platformName,
@@ -1895,6 +1952,9 @@ func normalizeDNSEngine(engine string) string {
 	if model.NormalizeImportType(engine) == model.ImportTypeSoar {
 		return model.ImportTypeSoar
 	}
+	if model.NormalizeImportType(engine) == model.ImportTypeDnstt {
+		return model.ImportTypeDnstt
+	}
 	if model.NormalizeImportType(engine) == model.ImportTypeCottenDNS {
 		return model.ImportTypeCottenDNS
 	}
@@ -1904,6 +1964,9 @@ func normalizeDNSEngine(engine string) string {
 func dnsEngineDisplayName(engine string) string {
 	if normalizeDNSEngine(engine) == model.ImportTypeSoar {
 		return "Soar"
+	}
+	if normalizeDNSEngine(engine) == model.ImportTypeDnstt {
+		return "DNSTT"
 	}
 	if normalizeDNSEngine(engine) == model.ImportTypeCottenDNS {
 		return "CottenDNS"

@@ -5,6 +5,7 @@ export interface ConnectionProfile {
   id: string;
   name: string;
   soarSettings?: SoarSettings;
+  dnsttSettings?: DnsttSettings;
   bootstrapResolvers?: string[];
   subscription?: SubscriptionSource;
   remoteId?: string;
@@ -16,7 +17,7 @@ export interface ConnectionProfile {
   resolverProfileId: string;
 }
 
-export type ImportType = "masterdns" | "stormdns" | "cottendns" | "soar";
+export type ImportType = "masterdns" | "stormdns" | "cottendns" | "soar" | "dnstt";
 
 export type CottenDNSOptionValue = string | number | boolean | string[];
 
@@ -630,6 +631,31 @@ export interface SoarSettings {
  transport:string;discovery:boolean;country:string;discoveryWant:number;discoveryConcurrency:number;discoveryPaceMs:number;
  safeQName:number;maxQName:number;maxAnswer:number;holdMs:number;maxInflight:number;maxPathWindow:number;maxStreams:number;
  streamWindowKiB:number;sendBufferKiB:number;sessionIdleSeconds:number;dialTimeoutSeconds:number;
+}
+// DNSTT settings: backend type plus its credentials, and the Stage 2
+// transport/wire fields. Transport "" means DNSTT-compat, like "dnstt".
+// Wire fields are 0/empty for the mode default; the wrapper resolves them
+// to the DNSTT-compat preset (TXT, 8-byte ClientID, 253-byte QNAME, 2m
+// idle, 10s keep-alive) or the VayDNS-native defaults (2-byte ClientID,
+// 101-byte QNAME, 10s idle, 2s keep-alive). Stage 3 adds SlipStream
+// ("slipstream"): no server public key, no wire fields; the server is
+// pinned with an optional certificate (cert) instead.
+export interface DnsttSettings {
+ backendType:string;
+ backendUser?:string;
+ backendPassword?:string;
+ backendPk?:string;
+ transport?:string;
+ dnsttCompat?:boolean;
+ recordType?:string;
+ clientIdSize?:number;
+ maxQnameLen?:number;
+ idleTimeoutSeconds?:number;
+ keepaliveSeconds?:number;
+ cert?:string;
+ authoritative?:string;
+ congestionControl?:string;
+ keepAliveIntervalMs?:number;
 }
 export interface SubscriptionSource {
  url:string;remoteId:string;allowHttp:boolean;updatedAt:number;intervalHours:number;upload:number;download:number;total:number;expiresAt:number;

@@ -71,7 +71,7 @@ func buildLaunchConfig(state model.AppState, settings model.SettingsProfile) (La
 	}
 	requestedEngine := model.NormalizeImportType(connection.ImportType)
 	engine := requestedEngine
-	if requestedEngine != model.ImportTypeCottenDNS && requestedEngine != model.ImportTypeSoar {
+	if requestedEngine != model.ImportTypeCottenDNS && requestedEngine != model.ImportTypeSoar && requestedEngine != model.ImportTypeDnstt {
 		engine = model.ImportTypeMasterDNS
 	}
 	settings.ImportType = engine
@@ -138,6 +138,13 @@ func buildLaunchConfig(state model.AppState, settings model.SettingsProfile) (La
 		}
 		var err error
 		clientConfig, err = renderSoarConfig(connection, masterDNSSettings)
+		if err != nil {
+			return LaunchConfig{}, err
+		}
+	}
+	if engine == model.ImportTypeDnstt {
+		var err error
+		clientConfig, err = renderDnsttConfig(connection, masterDNSSettings)
 		if err != nil {
 			return LaunchConfig{}, err
 		}

@@ -154,6 +154,7 @@ func runtimeManagerOptions(runtimeDir string) runtimemgr.Options {
 		MasterDNSSource:   findMasterDNSSourceDir(),
 		CottenDNSSource:   findCottenDNSSourceDir(),
 		SoarSource:        findDNSSourceDir("Soar"),
+		DnsttSource:       findDNSSourceDir("Dnstt"),
 		ClientsDir:        findClientsDir(),
 		XrayCoresDir:      findXrayCoresDir(),
 		EmbeddedClientsFS: clientAssets,
@@ -207,6 +208,11 @@ func (a *App) SaveConnectionProfile(profile model.ConnectionProfile) (model.AppS
 	profile = model.NormalizeConnectionProfileDomains(profile)
 	if profile.ImportType == model.ImportTypeSoar {
 		if err := model.ValidateSoarProfile(profile); err != nil {
+			return a.state, err
+		}
+	}
+	if profile.ImportType == model.ImportTypeDnstt {
+		if err := model.ValidateDnsttProfile(profile); err != nil {
 			return a.state, err
 		}
 	}
@@ -649,7 +655,7 @@ func (a *App) ImportSettingsProfileToml(rawText, suggestedName string, importTyp
 func (a *App) DeleteSettingsProfile(id string) (model.AppState, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if id == model.DefaultSettingsProfileID || id == model.MasterDNSSettingsProfileID || id == model.DefaultCottenDNSSettingsID || id == model.DefaultSoarSettingsID {
+	if id == model.DefaultSettingsProfileID || id == model.MasterDNSSettingsProfileID || id == model.DefaultCottenDNSSettingsID || id == model.DefaultSoarSettingsID || id == model.DefaultDnsttSettingsID {
 		return a.state, fmt.Errorf("built-in setting profile cannot be deleted")
 	}
 	a.state.SettingsProfiles = slices.DeleteFunc(a.state.SettingsProfiles, func(profile model.SettingsProfile) bool {
@@ -702,6 +708,18 @@ func (a *App) selectSettingsForEngineLocked(engine string) {
 			}
 		}
 		p := model.DefaultSoarSettingsProfile()
+		a.state.SettingsProfiles = append(a.state.SettingsProfiles, p)
+		a.state.SelectedSettingsProfileID = p.ID
+		return
+	}
+	if engine == model.ImportTypeDnstt {
+		for _, p := range a.state.SettingsProfiles {
+			if p.ID == model.DefaultDnsttSettingsID {
+				a.state.SelectedSettingsProfileID = p.ID
+				return
+			}
+		}
+		p := model.DefaultDnsttSettingsProfile()
 		a.state.SettingsProfiles = append(a.state.SettingsProfiles, p)
 		a.state.SelectedSettingsProfileID = p.ID
 		return
@@ -958,6 +976,9 @@ func (a *App) ExportAllConnectionProfileLinks() (string, error) {
 func (a *App) ExportSettingsProfileToml(profile model.SettingsProfile) (string, error) {
 	if profile.ImportType == model.ImportTypeSoar {
 		return "", fmt.Errorf("Soar uses JSON; export its connection link or a full backup instead of MasterDNS TOML")
+	}
+	if profile.ImportType == model.ImportTypeDnstt {
+		return "", fmt.Errorf("DNSTT uses JSON; export its connection link or a full backup instead of MasterDNS TOML")
 	}
 	return storm.RenderExportClientTOML(profile), nil
 }
@@ -1408,6 +1429,8 @@ func dnsEngineDisplayName(engine string) string {
 		return "CottenDNS"
 	case model.ImportTypeSoar:
 		return "Soar"
+	case model.ImportTypeDnstt:
+		return "DNSTT"
 	default:
 		return "MasterDNS"
 	}
@@ -1436,7 +1459,7 @@ func findDNSSourceDir(directoryName string) string {
 	}
 	for _, candidate := range candidates {
 		entry := filepath.Join(candidate, "cmd", "client", "main.go")
-		if directoryName == "Soar" {
+		if directoryName == "Soar" || directoryName == "Dnstt" {
 			entry = filepath.Join(candidate, "main.go")
 		}
 		if _, err := os.Stat(entry); err == nil {

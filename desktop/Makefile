@@ -232,6 +232,8 @@ prepare-embedded-client:
 	$(MAKE) masterdns-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
 	$(MAKE) cottendns-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
 	$(MAKE) soar-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
+	$(MAKE) dnstt-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
+	$(MAKE) slipstream-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
 
 prepare-embedded-macos-clients:
 	$(MAKE) prepare-embedded-client TARGET_GOOS=darwin TARGET_GOARCH="$(MACOS_CLIENT_ARCH)"
@@ -269,6 +271,9 @@ prepare-embedded-platform:
 	fi
 	$(MAKE) masterdns-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
 	$(MAKE) cottendns-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
+	$(MAKE) soar-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
+	$(MAKE) dnstt-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
+	$(MAKE) slipstream-client-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
 	$(MAKE) xray-core-target TARGET_GOOS="$(TARGET_GOOS)" TARGET_GOARCH="$(TARGET_GOARCH)"
 	@set -e; \
 	core="xray-$(TARGET_GOOS)-$(TARGET_GOARCH)"; \
@@ -501,6 +506,8 @@ package-assets:
 	cp ../vendor/licenses/Xray-LICENSE.txt build/bin/licenses/Xray-LICENSE.txt
 	cp "$$(go list -m -f '{{.Dir}}' github.com/wailsapp/wails/v2)/LICENSE" build/bin/licenses/Wails-LICENSE.txt
 	cp ../Soar/third_party/soar/LICENSE build/bin/licenses/Soar-LICENSE.txt
+	cp ../Dnstt/COPYING build/bin/licenses/DNSTT-LICENSE.txt
+	cp ../vendor/licenses/SlipStream-LICENSE.txt build/bin/licenses/SLIPSTREAM-LICENSE.txt
 	cp ../Soar/third_party/soar/WHITEDNS_CHANGES.md build/bin/licenses/Soar-WHITEDNS-CHANGES.md
 	cp ../Soar/data/THIRD_PARTY.md build/bin/licenses/Soar-DATA-NOTICES.md
 	cp ../MasterDnsVPN/LICENSE build/bin/licenses/MasterDNS-LICENSE.txt
@@ -540,7 +547,7 @@ test-stormdns: test-masterdns
 test-cottendns:
 	cd $(COTTENDNS_DIR) && go test ./...
 
-dns-clients: masterdns-client cottendns-client soar-client
+dns-clients: masterdns-client cottendns-client soar-client dnstt-client slipstream-client
 
 masterdns-client: stormdns-client
 
@@ -657,7 +664,7 @@ $(VERSION_FROM_ARGS):
 	@:
 endif
 
-.PHONY: soar-client soar-client-target
+.PHONY: soar-client soar-client-target dnstt-client dnstt-client-target slipstream-client slipstream-client-target
 soar-client:
 	$(MAKE) soar-client-target TARGET_GOOS=$(GOOS_VALUE) TARGET_GOARCH=$(GOARCH_VALUE)
 
@@ -669,3 +676,41 @@ soar-client-target:
 	mkdir -p clients "$(GO_BUILD_CACHE)"; \
 	(cd ../Soar && CGO_ENABLED=0 GOCACHE="$(GO_BUILD_CACHE)" GOOS="$(TARGET_GOOS)" GOARCH="$(TARGET_GOARCH)" go build -mod=readonly -trimpath -buildvcs=false -ldflags "$(HELPER_GO_LDFLAGS)" -o "../desktop/clients/$$helper" .); \
 	chmod 755 "clients/$$helper"
+
+dnstt-client:
+	$(MAKE) dnstt-client-target TARGET_GOOS=$(GOOS_VALUE) TARGET_GOARCH=$(GOARCH_VALUE)
+
+# No go.sum is committed for Dnstt (no Go toolchain on some build machines by
+# design), so resolve the VayDNS dependency set here before building in CI.
+dnstt-client-target:
+	@set -e; \
+	if [ -z "$(TARGET_GOOS)" ] || [ -z "$(TARGET_GOARCH)" ]; then printf 'Target OS and arch required\n' >&2; exit 1; fi; \
+	helper="dnstt-client-$(TARGET_GOOS)-$(TARGET_GOARCH)"; \
+	if [ "$(TARGET_GOOS)" = "windows" ]; then helper="$$helper.exe"; fi; \
+	mkdir -p clients "$(GO_BUILD_CACHE)"; \
+	(cd ../Dnstt && go mod tidy && CGO_ENABLED=0 GOCACHE="$(GO_BUILD_CACHE)" GOOS="$(TARGET_GOOS)" GOARCH="$(TARGET_GOARCH)" go build -mod=readonly -trimpath -buildvcs=false -o "../desktop/clients/$$helper" .); \
+	chmod 755 "clients/$$helper"
+
+slipstream-client:
+	$(MAKE) slipstream-client-target TARGET_GOOS=$(GOOS_VALUE) TARGET_GOARCH=$(GOARCH_VALUE)
+
+# SlipStream is a prebuilt Rust binary (Windows x64 only): download the
+# pinned release zip, verify its SHA-256 and size against
+# vendor/slipstream.json, and extract slipstream-client.exe into clients/.
+# On any other target this is a no-op, so Linux/macOS builds are
+# unaffected. There is no Rust toolchain step and no build from source:
+# the upstream project is deprecated (see vendor/slipstream.json) and
+# ships no other usable build. The zip is cached in $(GO_BUILD_CACHE) but
+# its hash is verified on every run.
+slipstream-client-target:
+	@set -e; \
+	if [ -z "$(TARGET_GOOS)" ] || [ -z "$(TARGET_GOARCH)" ]; then printf 'Target OS and arch required\n' >&2; exit 1; fi; \
+	if [ "$(TARGET_GOOS)" != "windows" ] || [ "$(TARGET_GOARCH)" != "amd64" ]; then printf 'Skipping SlipStream client for %s/%s (Windows x64 only)\n' "$(TARGET_GOOS)" "$(TARGET_GOARCH)"; exit 0; fi; \
+	mkdir -p clients "$(GO_BUILD_CACHE)"; \
+	zip="$(GO_BUILD_CACHE)/slipstream-windows-x86_64.zip"; \
+	if [ ! -f "$$zip" ]; then curl -fsSL -o "$$zip" "https://github.com/Mygod/slipstream-rust/releases/download/v0.1.1/slipstream-windows-x86_64.zip"; fi; \
+	python3 -c "import hashlib, json, sys; pin = json.load(open('../vendor/slipstream.json')); data = open(sys.argv[1], 'rb').read(); digest = hashlib.sha256(data).hexdigest(); assert digest == pin['zip_sha256'], 'SlipStream zip SHA-256 mismatch: ' + digest; assert len(data) == pin['zip_size_bytes'], 'SlipStream zip size mismatch'; print('Verified SlipStream zip', digest)" "$$zip"; \
+	rm -f "clients/slipstream-client.exe"; \
+	python3 -c "import zipfile, sys; zipfile.ZipFile(sys.argv[1]).extract('slipstream-client.exe', 'clients')" "$$zip"; \
+	mv "clients/slipstream-client.exe" "clients/slipstream-client-windows-amd64.exe"; \
+	chmod 755 "clients/slipstream-client-windows-amd64.exe"

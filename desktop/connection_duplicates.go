@@ -54,9 +54,36 @@ func (index *connectionDuplicateIndex) key(profile model.ConnectionProfile, impo
 			defaults := model.DefaultSoarSettings()
 			profile.SoarSettings = &defaults
 		}
+		profile.DnsttSettings = nil
+		profile.EncryptionMethod = 0
+	} else if profile.ImportType == model.ImportTypeDnstt {
+		if importing && len(profile.BootstrapResolvers) > 0 {
+			resolverKey = "managed:" + resolver.ValidateText(strings.Join(profile.BootstrapResolvers, "\n")).NormalizedText
+		} else if profile.ID != "" && profile.ResolverProfileID == profile.ID+"-dns" {
+			var ok bool
+			resolverKey, ok = index.managed[profile.ResolverProfileID]
+			if !ok {
+				value, exists := index.resolvers[profile.ResolverProfileID]
+				if !exists {
+					return ""
+				}
+				page, err := profiles.ReadResolverPreviewPage(value, 0, profiles.MaxResolverPreviewLimit)
+				if err != nil || page.HasMore || len(page.Resolvers) == 0 {
+					return "" // Never remove profiles whose effective resolvers cannot be compared.
+				}
+				resolverKey = "managed:" + strings.Join(page.Resolvers, "\n")
+				index.managed[profile.ResolverProfileID] = resolverKey
+			}
+		}
+		if profile.DnsttSettings == nil {
+			defaults := model.DefaultDnsttSettings()
+			profile.DnsttSettings = &defaults
+		}
+		profile.SoarSettings = nil
 		profile.EncryptionMethod = 0
 	} else {
 		profile.SoarSettings = nil
+		profile.DnsttSettings = nil
 	}
 	// Names and local IDs do not affect a connection. Source/account ownership
 	// does: identical endpoints from different subscriptions remain independent.
@@ -99,7 +126,7 @@ func (a *App) RemoveDuplicateConnectionProfiles() (model.ConnectionDeduplication
 		key := index.key(profile, false)
 		if key != "" && seen[key] && !protected(profile) {
 			removed++
-			if profile.ImportType == model.ImportTypeSoar && profile.ResolverProfileID == profile.ID+"-dns" {
+			if (profile.ImportType == model.ImportTypeSoar || profile.ImportType == model.ImportTypeDnstt) && profile.ResolverProfileID == profile.ID+"-dns" {
 				removedResolvers[profile.ResolverProfileID] = true
 			}
 			continue

@@ -1,10 +1,15 @@
 package profiles
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"math/big"
 	"strings"
 	"testing"
+	"time"
 
 	"whitedns-desktop/internal/model"
 )
@@ -266,5 +271,234 @@ func modelConnectionProfile(name, domain, key string, method int) model.Connecti
 		Domain:           domain,
 		EncryptionKey:    key,
 		EncryptionMethod: method,
+	}
+}
+
+const dnsttTestKey = "abababababababababababababababababababababababababababababababab"
+
+func dnsttWireSettings(t *testing.T, profile model.ConnectionProfile) model.DnsttSettings {
+	t.Helper()
+	if profile.DnsttSettings == nil {
+		t.Fatal("profile has no DNSTT settings")
+	}
+	return *profile.DnsttSettings
+}
+
+func TestDnsttHumanVaydnsLinkRoundTripsWireFields(t *testing.T) {
+	link := "dnst://t.example.com/vaydns/socks?pubkey=" + dnsttTestKey + "&record-type=cname&clientid-size=4&max-qname-len=120&idle-timeout=2m&keepalive=5s#My%20VayDNS"
+	profiles, err := ParseConnectionProfileImports(link, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := dnsttWireSettings(t, profiles[0])
+	if settings.Transport != "vaydns" || settings.RecordType != "cname" || settings.ClientIdSize != 4 || settings.MaxQnameLen != 120 || settings.IdleTimeoutSeconds != 120 || settings.KeepaliveSeconds != 5 {
+		t.Fatalf("vaydns link wire fields wrong: %+v", settings)
+	}
+	exported, err := ExportConnectionProfile(profiles[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(exported, "/vaydns/") {
+		t.Fatalf("vaydns profile exported as dnstt link: %q", exported)
+	}
+	again, err := ParseConnectionProfileImports(exported, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTripped := dnsttWireSettings(t, again[0])
+	if roundTripped != settings {
+		t.Fatalf("vaydns round-trip lost wire fields: %+v != %+v", roundTripped, settings)
+	}
+}
+
+func TestDnsttHumanDnsttLinkRoundTrips(t *testing.T) {
+	link := "dnst://t.example.com/dnstt/socks?pubkey=" + dnsttTestKey + "#My%20DNSTT"
+	profiles, err := ParseConnectionProfileImports(link, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := dnsttWireSettings(t, profiles[0])
+	if settings.Transport != "dnstt" || settings.RecordType != "" || settings.ClientIdSize != 0 || settings.MaxQnameLen != 0 || settings.IdleTimeoutSeconds != 0 || settings.KeepaliveSeconds != 0 {
+		t.Fatalf("Stage 1 dnstt link gained wire fields: %+v", settings)
+	}
+	exported, err := ExportConnectionProfile(profiles[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(exported, "/dnstt/") || strings.Contains(exported, "record-type") || strings.Contains(exported, "clientid-size") {
+		t.Fatalf("dnstt profile exported unexpected wire params: %q", exported)
+	}
+}
+
+func TestDnsttLinkIgnoresWireParamsAndRejectsNonTxtRecord(t *testing.T) {
+	ignored := "dnst://t.example.com/dnstt/socks?pubkey=" + dnsttTestKey + "&clientid-size=4&idle-timeout=60s&keepalive=5s#Ignored"
+	profiles, err := ParseConnectionProfileImports(ignored, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := dnsttWireSettings(t, profiles[0])
+	if settings.ClientIdSize != 0 || settings.IdleTimeoutSeconds != 0 || settings.KeepaliveSeconds != 0 {
+		t.Fatalf("dnstt link wire params were not ignored: %+v", settings)
+	}
+	rejected := "dnst://t.example.com/dnstt/socks?pubkey=" + dnsttTestKey + "&record-type=cname#Rejected"
+	if _, err := ParseConnectionProfileImports(rejected, "resolver-custom", ""); err == nil {
+		t.Fatal("dnstt link with record-type=cname accepted")
+	}
+}
+
+func TestDnsttJSONVaydnsLinkRoundTrips(t *testing.T) {
+	raw, err := json.Marshal(map[string]any{
+		"tag": "My VayDNS JSON",
+		"transport": map[string]any{
+			"type": "vaydns", "domain": "t.example.com", "pubkey": dnsttTestKey,
+		},
+		"backend": map[string]any{"type": "ssh", "user": "mehmet", "password": "secret"},
+		"record_type": "srv", "dnstt_compat": false, "clientid_size": 3,
+		"max_qname_len": 200, "idle_timeout": "90s", "keepalive": 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := "dnst://" + base64.RawURLEncoding.EncodeToString(raw)
+	profiles, err := ParseConnectionProfileImports(link, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := dnsttWireSettings(t, profiles[0])
+	if settings.Transport != "vaydns" || settings.RecordType != "srv" || settings.DnsttCompat || settings.ClientIdSize != 3 || settings.MaxQnameLen != 200 || settings.IdleTimeoutSeconds != 90 || settings.KeepaliveSeconds != 10 {
+		t.Fatalf("vaydns JSON link wire fields wrong: %+v", settings)
+	}
+	exported, err := ExportConnectionProfile(profiles[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := ParseConnectionProfileImports(exported, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if roundTripped := dnsttWireSettings(t, again[0]); roundTripped != settings {
+		t.Fatalf("vaydns JSON round-trip lost wire fields: %+v != %+v", roundTripped, settings)
+	}
+}
+
+func TestDnsttTransportsMasterdnsStillRejected(t *testing.T) {
+	link := "dnst://" + "t.example.com/masterdns/socks?pubkey=" + dnsttTestKey + "#Nope"
+	if _, err := ParseConnectionProfileImports(link, "resolver-custom", ""); err == nil {
+		t.Fatal("dnstt transport \"masterdns\" accepted")
+	}
+}
+
+// slipstreamTestCert is a self-signed certificate as base64url DER, the
+// "cert" value of a SlipStream link.
+func slipstreamTestCert(t *testing.T) string {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(der)
+}
+
+func TestDnsttJSONSlipstreamLinkRoundTrips(t *testing.T) {
+	cert := slipstreamTestCert(t)
+	raw, err := json.Marshal(map[string]any{
+		"tag": "My Slipstream",
+		"transport": map[string]any{
+			"type": "slipstream", "domain": "s.example.com", "cert": cert,
+			"resolvers": []string{"203.0.113.10:53"}, "authoritative": false,
+			"congestion_control": "bbr", "keep_alive_interval": 400,
+		},
+		"backend": map[string]any{"type": "socks"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := "dnst://" + base64.RawURLEncoding.EncodeToString(raw)
+	profiles, err := ParseConnectionProfileImports(link, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(profiles) != 1 {
+		t.Fatalf("expected 1 profile, got %d", len(profiles))
+	}
+	profile := profiles[0]
+	if profile.EncryptionKey != "" {
+		t.Fatalf("slipstream profile stored a public key: %q", profile.EncryptionKey)
+	}
+	if len(profile.BootstrapResolvers) != 1 || profile.BootstrapResolvers[0] != "203.0.113.10:53" {
+		t.Fatalf("slipstream resolvers wrong: %v", profile.BootstrapResolvers)
+	}
+	settings := dnsttWireSettings(t, profile)
+	if settings.Transport != "slipstream" || settings.Cert != cert || settings.Authoritative != "" || settings.CongestionControl != "bbr" || settings.KeepAliveIntervalMs != 400 {
+		t.Fatalf("slipstream JSON link fields wrong: %+v", settings)
+	}
+	exported, err := ExportConnectionProfile(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(exported, "dnst://s.example.com/slipstream/") {
+		t.Fatalf("slipstream profile exported in human form: %q", exported)
+	}
+	again, err := ParseConnectionProfileImports(exported, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if roundTripped := dnsttWireSettings(t, again[0]); roundTripped != settings {
+		t.Fatalf("slipstream JSON round-trip lost fields: %+v != %+v", roundTripped, settings)
+	}
+	if len(again[0].BootstrapResolvers) != 1 || again[0].BootstrapResolvers[0] != "203.0.113.10:53" {
+		t.Fatalf("slipstream JSON round-trip lost resolvers: %v", again[0].BootstrapResolvers)
+	}
+}
+
+func TestDnsttHumanSlipstreamLinkRoundTrips(t *testing.T) {
+	cert := slipstreamTestCert(t)
+	link := "dnst://s.example.com/slipstream/socks?cert=" + cert + "&authoritative=203.0.113.10%3A53&congestion-control=dcubic&keep-alive-interval=1000#My%20Slipstream"
+	profiles, err := ParseConnectionProfileImports(link, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := dnsttWireSettings(t, profiles[0])
+	if settings.Transport != "slipstream" || settings.Cert != cert || settings.Authoritative != "203.0.113.10:53" || settings.CongestionControl != "dcubic" || settings.KeepAliveIntervalMs != 1000 {
+		t.Fatalf("slipstream human link fields wrong: %+v", settings)
+	}
+	if profiles[0].EncryptionKey != "" {
+		t.Fatalf("slipstream human link stored a public key: %q", profiles[0].EncryptionKey)
+	}
+}
+
+func TestDnsttSlipstreamLinkRejectsBadCertAndBadAuthoritative(t *testing.T) {
+	badCert := "dnst://s.example.com/slipstream/socks?cert=not-base64!!!#Nope"
+	if _, err := ParseConnectionProfileImports(badCert, "resolver-custom", ""); err == nil {
+		t.Fatal("slipstream link with an invalid cert accepted")
+	}
+	badAuthoritative := "dnst://s.example.com/slipstream/socks?authoritative=example.com#Nope"
+	if _, err := ParseConnectionProfileImports(badAuthoritative, "resolver-custom", ""); err == nil {
+		t.Fatal("slipstream link with a hostname authoritative server accepted")
+	}
+	badCC := "dnst://s.example.com/slipstream/socks?congestion-control=cubic#Nope"
+	if _, err := ParseConnectionProfileImports(badCC, "resolver-custom", ""); err == nil {
+		t.Fatal("slipstream link with congestion-control=cubic accepted")
+	}
+}
+
+func TestDnsttSlipstreamLinkNeedsNoPubkey(t *testing.T) {
+	// No pubkey at all: a plain slipstream link imports fine.
+	link := "dnst://s.example.com/slipstream/socks#My Slipstream"
+	profiles, err := ParseConnectionProfileImports(link, "resolver-custom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profiles[0].DnsttSettings == nil || profiles[0].DnsttSettings.Transport != "slipstream" {
+		t.Fatalf("slipstream link did not import as slipstream: %+v", profiles[0].DnsttSettings)
 	}
 }

@@ -1,4 +1,5 @@
 import { SoarFields, defaultSoarSettings } from "./SoarFields";
+import { DnsttFields, defaultDnsttSettings } from "./DnsttFields";
 import { APP_VERSION } from "./version";
 import { QuickSetup } from "./QuickSetup";
 import { SocialLinks } from "./SocialLinks";
@@ -214,6 +215,7 @@ const importTypeOptions: Array<[ImportType, string]> = [
   ["stormdns", "StormDNS"],
   ["cottendns", "CottenDNS"],
   ["soar", "Soar"],
+  ["dnstt", "DNSTT"],
 ];
 const connectionProfileFilterOptions: Array<[ConnectionProfileFilter, string]> = [
   ["all", "All"],
@@ -286,12 +288,12 @@ function normalizeRuntimeLogEntry(value: RuntimeLogEntry | string): RuntimeLogEn
 }
 
 function normalizeImportType(value?: string): ImportType {
-  return value === "stormdns" || value === "cottendns" || value === "soar" ? value : "masterdns";
+  return value === "stormdns" || value === "cottendns" || value === "soar" || value === "dnstt" ? value : "masterdns";
 }
 
 function importTypeLabel(value?: string): string {
   const normalized = normalizeImportType(value);
-  return normalized === "soar" ? "Soar" : normalized === "stormdns" ? "StormDNS" : normalized === "cottendns" ? "CottenDNS" : "MasterDNS";
+  return normalized === "soar" ? "Soar" : normalized === "dnstt" ? "DNSTT" : normalized === "stormdns" ? "StormDNS" : normalized === "cottendns" ? "CottenDNS" : "MasterDNS";
 }
 
 function settingsEngineLabel(profile?: SettingsProfile, engine?: string): string {
@@ -1726,7 +1728,7 @@ function DashboardPage({
   const [proxyCountryLookup, setProxyCountryLookup] = useState<ProxyCountryLookupResult | null>(null);
   const [proxyCountryLookupRunning, setProxyCountryLookupRunning] = useState(false);
   const [proxyCountryRetry, setProxyCountryRetry] = useState(0);
-  const missingConnection = connectionDomains(selectedConnection).length === 0 || !selectedConnection?.encryptionKey.trim();
+  const missingConnection = connectionDomains(selectedConnection).length === 0 || (!isSlipstreamProfile(selectedConnection) && !selectedConnection?.encryptionKey.trim());
   const configuredResolverCount = resolverProfileCount(selectedResolver, validation);
   const missingResolvers = configuredResolverCount <= 0 || (!isFileBackedResolver(selectedResolver) && !validation.isValid);
   const connectDisabled = parallelRunning || (canStart && (missingConnection || missingResolvers));
@@ -1902,7 +1904,7 @@ function DashboardPage({
       className="dashboard-page"
       actions={
         <>
-          <Button disabled={selectedConnection?.importType === "soar"}
+          <Button disabled={selectedConnection?.importType === "soar" || selectedConnection?.importType === "dnstt"}
             variant="outline"
             onClick={() =>
               onRun(async () => {
@@ -1971,7 +1973,7 @@ function DashboardPage({
                   <ConnectActionButtons
                     disabled={connectDisabled}
                     parallelDisabled={connectDisabled}
-                    showParallel={selectedConnection?.importType !== "soar"}
+                    showParallel={selectedConnection?.importType !== "soar" && selectedConnection?.importType !== "dnstt"}
                     parallelRunning={parallelRunning}
                     status={runtime.status}
                     label={connectionActionLabel}
@@ -1993,7 +1995,7 @@ function DashboardPage({
                     {isConnecting ? <X className="size-5" /> : <Power className="size-5" />}
                     {connectionActionLabel}
                   </Button>
-                  {isConnected && selectedConnection?.importType !== "soar" && <Button size="lg" variant="secondary" disabled className="h-11 px-6" title="Disconnect before testing connections"><Activity className="size-5" />Parallel test</Button>}</>
+                  {isConnected && selectedConnection?.importType !== "soar" && selectedConnection?.importType !== "dnstt" && <Button size="lg" variant="secondary" disabled className="h-11 px-6" title="Disconnect before testing connections"><Activity className="size-5" />Parallel test</Button>}</>
                 )}
               </div>
           </div>
@@ -2968,7 +2970,7 @@ function ConnectionsPage({
   const testRunRef = useRef(0);
   const runtimeBusy = state.runtime.status !== "disconnected" && state.runtime.status !== "failed";
   const missingDomain = connectionDomains(draft).length === 0;
-  const missingKey = !draft.encryptionKey.trim();
+  const missingKey = !isSlipstreamProfile(draft) && !draft.encryptionKey.trim();
   const isSubscription = /^https?:\/\//i.test(importText.trim());
   const isHTTPSubscription = /^http:\/\//i.test(importText.trim());
   const importDisabled = !importText.trim() || subscriptionBusy || (isSubscription && isProfileLocked) || (isHTTPSubscription && !allowHTTP);
@@ -3059,6 +3061,7 @@ function ConnectionsPage({
       domains: [],
       encryptionKey: "",
       encryptionMethod: 1,
+      dnsttSettings: defaultDnsttSettings,
       resolverProfileId: state.selectedResolverProfileId,
     });
     setEditorOpen(true);
@@ -3490,10 +3493,10 @@ function ConnectionsPage({
                         <div className="flex min-w-0 items-center gap-2">
                           <span className="truncate font-medium">{profile.name || "Connection"}</span>
                           <Badge variant="secondary" className="shrink-0 text-[10px] px-1.5">
-                            {importTypeLabel(profile.importType)}
+                            {profile.importType === "dnstt" && profile.dnsttSettings?.transport === "slipstream" ? "SlipStream" : profile.importType === "dnstt" && profile.dnsttSettings?.transport === "vaydns" ? "VayDNS" : importTypeLabel(profile.importType)}
                           </Badge>
                           <Badge variant="outline" className="shrink-0 text-[10px] px-1.5">
-                            {profile.importType === "soar" ? "ChaCha20-Poly1305" : encryptionMethodLabel(profile.encryptionMethod)}
+                            {profile.importType === "soar" ? "ChaCha20-Poly1305" : profile.importType === "dnstt" ? (profile.dnsttSettings?.transport === "slipstream" ? "QUIC" : "Noise NK") : encryptionMethodLabel(profile.encryptionMethod)}
                           </Badge>
                           {selectedProfile && (
                             <Badge variant="outline" className="shrink-0 text-[10px] px-1.5">
@@ -3555,7 +3558,7 @@ function ConnectionsPage({
         <DialogContent className="max-h-[calc(100svh-2rem)] grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden sm:max-w-4xl">
           <DialogHeader>
             <DialogTitle>{draft.id ? draft.name : "New connection"}</DialogTitle>
-            <DialogDescription>{draft.importType === "soar" ? "Lantern Soar DNS tunnel" : "DNS tunnel connection"}</DialogDescription>
+            <DialogDescription>{draft.importType === "soar" ? "Lantern Soar DNS tunnel" : draft.importType === "dnstt" ? (draft.dnsttSettings?.transport === "slipstream" ? "SlipStream DNS tunnel (Windows x64 only, no server public key)" : draft.dnsttSettings?.transport === "vaydns" ? "VayDNS DNS tunnel (VayDNS native)" : "DNSTT DNS tunnel (VayDNS, DNSTT-compat)") : "DNS tunnel connection"}</DialogDescription>
           </DialogHeader>
           <div className="min-h-0 overflow-y-auto pr-1">
             <FieldGroup className="grid gap-4 md:grid-cols-2">
@@ -3563,7 +3566,7 @@ function ConnectionsPage({
               <SelectField
                 label="Import type"
                 value={normalizeImportType(draft.importType)}
-                onChange={(nextImportType) => setDraft({ ...draft, importType: nextImportType, soarSettings: nextImportType === "soar" ? draft.soarSettings || defaultSoarSettings : draft.soarSettings })}
+                onChange={(nextImportType) => setDraft({ ...draft, importType: nextImportType, soarSettings: nextImportType === "soar" ? draft.soarSettings || defaultSoarSettings : draft.soarSettings, dnsttSettings: nextImportType === "dnstt" ? draft.dnsttSettings || defaultDnsttSettings : draft.dnsttSettings })}
                 options={importTypeOptions}
               />
               <TextAreaField
@@ -3574,18 +3577,18 @@ function ConnectionsPage({
                   setDraft({ ...draft, domain: domains[0] || "", domains: value.split(/\r?\n/) });
                 }}
                 placeholder={"v1.example.com\nv2.example.com"}
-                description={draft.importType === "soar" ? "Use the single account domain supplied by the Soar server." : "One domain per line. Every domain must point to the same DNS tunnel server. CottenDNS can spread duplicate packets across them."}
+                description={draft.importType === "soar" ? "Use the single account domain supplied by the Soar server." : draft.importType === "dnstt" ? "Use the single tunnel domain supplied by the DNSTT server." : "One domain per line. Every domain must point to the same DNS tunnel server. CottenDNS can spread duplicate packets across them."}
                 error={missingDomain ? "At least one DNS tunnel domain is required." : undefined}
                 className="min-h-28 font-mono text-sm md:col-span-2"
               />
-              <SecretField
-                label={draft.importType === "soar" ? "Server public key (Ed25519, base64)" : "Encryption key"}
+              {!isSlipstreamProfile(draft) && <SecretField
+                label={draft.importType === "soar" ? "Server public key (Ed25519, base64)" : draft.importType === "dnstt" ? "Server public key (DNSTT, 64 hex digits)" : "Encryption key"}
                 value={draft.encryptionKey}
                 onChange={(encryptionKey) => setDraft({ ...draft, encryptionKey })}
                 error={missingKey ? "Encryption key is required." : undefined}
                 revealable
-              />
-              {draft.importType !== "soar" && <SelectField
+              />}
+              {draft.importType !== "soar" && draft.importType !== "dnstt" && <SelectField
                 label={normalizeImportType(draft.importType) === "cottendns" ? "Normal-mode encryption" : "Encryption"}
                 description={normalizeImportType(draft.importType) === "cottendns"
                   ? "CottenMax uses its own authenticated ChaCha20-Poly1305 transport. Both modes use the same encryption key above."
@@ -3609,6 +3612,7 @@ function ConnectionsPage({
               />
             </FieldGroup>
             {draft.importType === "soar" && <SoarFields value={draft.soarSettings || defaultSoarSettings} onChange={(soarSettings) => setDraft({ ...draft, soarSettings })} />}
+            {draft.importType === "dnstt" && <DnsttFields value={draft.dnsttSettings || defaultDnsttSettings} onChange={(dnsttSettings) => setDraft({ ...draft, dnsttSettings })} />}
           </div>
           <DialogFooter className="sm:justify-between">
             {draft.id !== "default" && Boolean(draft.id) ? (
@@ -3636,13 +3640,13 @@ function ConnectionsPage({
         <DialogContent className="max-h-[calc(100svh-2rem)] overflow-y-auto sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>Import Connections</DialogTitle>
-            <DialogDescription>Paste an HTTPS subscription URL, or Soar, MasterDNS, StormDNS or CottenDNS profile links.</DialogDescription>
+            <DialogDescription>Paste an HTTPS subscription URL, or Soar, MasterDNS, StormDNS, CottenDNS or DNSTT profile links.</DialogDescription>
           </DialogHeader>
           <TextAreaField
             label="Profiles"
             value={importText}
             onChange={setImportText}
-            placeholder={"https://panel.example.com/sub/...\nsoar://...\nmasterdns://..."}
+            placeholder={"https://panel.example.com/sub/...\nsoar://...\ndnst://...\nmasterdns://..."}
             className="h-[min(45svh,18rem)] min-h-0 resize-none overflow-auto font-mono text-xs"
           />
           {isHTTPSubscription && <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={allowHTTP} onChange={(e) => setAllowHTTP(e.target.checked)} disabled={subscriptionBusy} />Allow unencrypted HTTP for this source. Its URL and keys can be exposed; HTTPS is recommended.</label>}
@@ -4157,7 +4161,7 @@ function SettingsPage({
   const importDisabled = !importText.trim();
   const cottenDnsDraft = normalizeImportType(draft.importType) === "cottendns";
   const defaultSettingsDraft = draft.id === "settings-default";
-  const visibleSettingsSections = normalizeImportType(draft.importType) === "soar"
+  const visibleSettingsSections = normalizeImportType(draft.importType) === "soar" || normalizeImportType(draft.importType) === "dnstt"
     ? settingsSections.filter((item) => item.id === "general" || item.id === "proxy")
     : cottenDnsDraft
     ? settingsSections.filter((item) => item.id === "general" || item.id === "proxy" || item.id === "cottendns")
@@ -4302,7 +4306,7 @@ function SettingsPage({
         title="Runtime Settings"
         actions={
           <>
-            <Button variant="outline" disabled={selected.importType === "soar"} onClick={exportToml}>
+            <Button variant="outline" disabled={selected.importType === "soar" || selected.importType === "dnstt"} onClick={exportToml}>
               <FileText />
               Export TOML
             </Button>
@@ -4397,13 +4401,13 @@ function SettingsPage({
                       </td>
                       <td className="min-w-0 px-3 py-3">
                         <span className="block truncate font-mono text-xs">
-                          {profile.importType === "soar" ? "In connection profile" : `U ${minUploadMTU}-${maxUploadMTU} · D ${minDownloadMTU}-${maxDownloadMTU}`}
+                          {profile.importType === "soar" || profile.importType === "dnstt" ? "In connection profile" : `U ${minUploadMTU}-${maxUploadMTU} · D ${minDownloadMTU}-${maxDownloadMTU}`}
                         </span>
                       </td>
                       <td className="px-3 py-3 font-mono text-xs">
-                        {profile.importType === "soar" ? "—" : `U${uploadDuplication} / D${downloadDuplication}`}
+                        {profile.importType === "soar" || profile.importType === "dnstt" ? "—" : `U${uploadDuplication} / D${downloadDuplication}`}
                       </td>
-                      <td className="px-3 py-3 uppercase">{profile.importType === "soar" ? "—" : logLevel || "WARN"}</td>
+                      <td className="px-3 py-3 uppercase">{profile.importType === "soar" || profile.importType === "dnstt" ? "—" : logLevel || "WARN"}</td>
                     </tr>
                   );
                 })}
@@ -4437,7 +4441,7 @@ function SettingsPage({
             </Tabs>
           </div>
           <DialogFooter className="sm:justify-between">
-            {draft.id !== "settings-default" && draft.id !== "settings-master-preset" && draft.id !== "settings-cottendns-preset" && draft.id !== "settings-soar-preset" && Boolean(draft.id) ? (
+            {draft.id !== "settings-default" && draft.id !== "settings-master-preset" && draft.id !== "settings-cottendns-preset" && draft.id !== "settings-soar-preset" && draft.id !== "settings-dnstt-preset" && Boolean(draft.id) ? (
               <Button type="button" variant="destructive" onClick={deleteSettingsDraft} className="sm:mr-auto">
                 <Trash2 />
                 Delete
@@ -4478,7 +4482,7 @@ function SettingsPage({
               label="Import type"
               value={importType}
               onChange={setImportType}
-              options={importTypeOptions.filter(([value]) => value !== "soar")}
+              options={importTypeOptions.filter(([value]) => value !== "soar" && value !== "dnstt")}
               description="Marker comments in exported TOML override this selection."
             />
             <TextAreaField
@@ -4704,7 +4708,7 @@ function SettingsFields({
               ]}
             />
           )}
-          {normalizeImportType(draft.importType) !== "cottendns" && normalizeImportType(draft.importType) !== "soar" && <SelectField
+          {normalizeImportType(draft.importType) !== "cottendns" && normalizeImportType(draft.importType) !== "soar" && normalizeImportType(draft.importType) !== "dnstt" && <SelectField
             label="Log level"
             value={draft.logLevel}
             onChange={(logLevel) => onDraft({ ...draft, logLevel: String(logLevel) })}
@@ -4715,7 +4719,7 @@ function SettingsFields({
               ["ERROR", "ERROR"],
             ]}
           />}
-          {normalizeImportType(draft.importType) !== "cottendns" && normalizeImportType(draft.importType) !== "soar" && (
+          {normalizeImportType(draft.importType) !== "cottendns" && normalizeImportType(draft.importType) !== "soar" && normalizeImportType(draft.importType) !== "dnstt" && (
             <ToggleField label="Base encode data" checked={draft.baseEncodeData} onChange={(baseEncodeData) => onDraft({ ...draft, baseEncodeData })} />
           )}
         </SettingsFieldSet>
@@ -4747,7 +4751,7 @@ function SettingsFields({
             <NumberField label="Public proxy port" value={draft.listenPort} onChange={(listenPort) => onDraft({ ...draft, listenPort })} />
           </SettingsFieldSet>
 
-          {!isCottenDNS && <SettingsFieldSet legend={draft.importType === "soar" ? "Soar upstream" : "MasterDNS/StormDNS upstream"}>
+          {!isCottenDNS && <SettingsFieldSet legend={draft.importType === "soar" ? "Soar upstream" : draft.importType === "dnstt" ? "DNSTT upstream" : "MasterDNS/StormDNS upstream"}>
             <TextField
               label="Internal DNS engine listen IP"
               value={draft.stormDnsListenIp}
@@ -4769,7 +4773,7 @@ function SettingsFields({
                 <SecretField label="Proxy password" value={draft.socksPassword} onChange={(socksPassword) => onDraft({ ...draft, socksPassword })} />
               </>
             )}
-            {draft.importType !== "soar" && <>
+            {draft.importType !== "soar" && draft.importType !== "dnstt" && <>
             <NumberField label="Local handshake timeout" value={draft.localHandshakeTimeoutSeconds} step="0.1" onChange={(localHandshakeTimeoutSeconds) => onDraft({ ...draft, localHandshakeTimeoutSeconds })} />
             <NumberField label="UDP associate timeout" value={draft.socksUdpAssociateReadTimeoutSeconds} step="0.1" onChange={(socksUdpAssociateReadTimeoutSeconds) => onDraft({ ...draft, socksUdpAssociateReadTimeoutSeconds })} />
             </>}
@@ -5364,7 +5368,8 @@ function ScannerPage({
   const selectedConnection = state.connectionProfiles.find((profile) => profile.id === connectionProfileId) || state.connectionProfiles[0];
   const cottenScan = normalizeImportType(selectedConnection?.importType) === "cottendns";
   const soarScan = normalizeImportType(selectedConnection?.importType) === "soar";
-  const maxScanParallel = soarScan ? 8 : 1000;
+  const dnsttScan = normalizeImportType(selectedConnection?.importType) === "dnstt";
+  const maxScanParallel = soarScan || dnsttScan ? 8 : 1000;
   const effectiveScanParallel = Math.max(1, Math.min(scanParallel, maxScanParallel));
   const connectionReady = Boolean(connectionDomains(selectedConnection).length && selectedConnection?.encryptionKey.trim());
   const progress = scanner.total > 0 ? Math.round((scanner.completed / scanner.total) * 100) : 0;
@@ -5465,7 +5470,7 @@ function ScannerPage({
             <Download />
             File
           </Button>
-          <Button variant="outline" disabled={!running || cottenScan || soarScan} onClick={pauseOrResume}>
+          <Button variant="outline" disabled={!running || cottenScan || soarScan || dnsttScan} onClick={pauseOrResume}>
             {scanner.paused ? <Play /> : <Pause />}
             {scanner.paused ? "Resume" : "Pause"}
           </Button>
@@ -5508,6 +5513,7 @@ function ScannerPage({
                 </Select>
                 <FieldDescription>{connectionDomainSummary(selectedConnection) || "Domain required"}</FieldDescription>
                 {soarScan && <FieldDescription>Verifies each resolver with the Soar server public key and an HTTPS transfer. Up to 8 workers; cancel is available, pause is not supported.</FieldDescription>}
+                {dnsttScan && <FieldDescription>Verifies each resolver with the DNSTT server public key and a backend transfer. Up to 8 workers; cancel is available, pause is not supported. DNSTT is slow; the first connection takes many seconds.</FieldDescription>}
                 {cottenScan && <FieldDescription>Uses the selected CottenDNS settings, including Normal/Max and DNS transport. Max Auto tests UDP and TCP independently.</FieldDescription>}
               </Field>
               <NumberField
@@ -5523,7 +5529,7 @@ function ScannerPage({
               <Alert variant="destructive">
                 <AlertCircle />
                 <AlertTitle>Connection profile incomplete</AlertTitle>
-                <AlertDescription>{soarScan ? "Choose a profile with one tunnel domain and a valid Soar server public key." : "Choose a profile with domain and encryption key."}</AlertDescription>
+                <AlertDescription>{soarScan ? "Choose a profile with one tunnel domain and a valid Soar server public key." : dnsttScan ? "Choose a profile with one tunnel domain and a valid DNSTT server public key (64 hex digits)." : "Choose a profile with domain and encryption key."}</AlertDescription>
               </Alert>
             )}
 
@@ -7388,8 +7394,12 @@ function validatorStatusLabel(status: string, paused = false): string {
   }
 }
 
+function isSlipstreamProfile(profile: ConnectionProfile | null | undefined): boolean {
+  return profile?.importType === "dnstt" && profile?.dnsttSettings?.transport === "slipstream";
+}
+
 function isExportableConnection(profile: ConnectionProfile): boolean {
-  return Boolean(connectionDomains(profile).length && profile.encryptionKey.trim());
+  return Boolean(connectionDomains(profile).length && (isSlipstreamProfile(profile) || profile.encryptionKey.trim()));
 }
 
 function messageFromError(err: unknown): string {

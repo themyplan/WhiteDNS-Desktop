@@ -95,7 +95,7 @@ func renderDNSConfig(settings model.SettingsProfile, tunEnabled bool) (string, e
 	if tunEnabled {
 		tunSettings := model.DefaultV2RaySettingsProfile()
 		config["inbounds"] = []any{inbound, renderTunInbound(tunSettings)}
-		// DNS queries arrive as UDP, but Soar accepts SOCKS CONNECT only. Cache
+		// DNS queries arrive as UDP, but Soar and DNSTT accept SOCKS CONNECT only. Cache
 		// answers and resolve over HTTPS inside the selected DNS tunnel. Literal
 		// server IPs avoid needing system DNS to bootstrap the tunnel's DNS.
 		config["dns"] = map[string]any{
@@ -117,7 +117,7 @@ func renderDNSConfig(settings model.SettingsProfile, tunEnabled bool) (string, e
 			map[string]any{"type": "field", "inboundTag": []string{TunDNSQueryTag}, "outboundTag": OutboundTag},
 			map[string]any{"type": "field", "inboundTag": []string{TunInboundTag}, "port": "53", "outboundTag": TunDNSTag},
 		}
-		if settings.ImportType == model.ImportTypeSoar {
+		if settings.ImportType == model.ImportTypeSoar || settings.ImportType == model.ImportTypeDnstt {
 			// Do not open a doomed UDP ASSOCIATE for every browser QUIC attempt.
 			// Browsers use HTTPS over TCP; DNS is handled by the preceding rule.
 			rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{TunInboundTag}, "network": "udp", "outboundTag": BlockTag})

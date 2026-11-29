@@ -180,6 +180,9 @@ func (a *App) StartScannerScan(request model.ScannerStartRequest) (model.Scanner
 	if model.NormalizeImportType(connection.ImportType) == model.ImportTypeSoar {
 		return a.startSoarDNSScanner(connection, inputPath, inputFileName, inputTotal, inputInvalid, inputDuplicates, scanParallel)
 	}
+	if model.NormalizeImportType(connection.ImportType) == model.ImportTypeDnstt {
+		return a.startDnsttDNSScanner(connection, inputPath, inputFileName, inputTotal, inputInvalid, inputDuplicates, scanParallel)
+	}
 	listenPort, apiPort, err := scannerRandomPorts()
 	if err != nil {
 		return a.GetScannerState(), err
@@ -1483,8 +1486,14 @@ func (a *App) scannerConnection(id string) (model.ConnectionProfile, error) {
 			}
 			return profile, nil
 		}
+		if engine == model.ImportTypeDnstt {
+			if err := model.ValidateDnsttProfile(profile); err != nil {
+				return model.ConnectionProfile{}, err
+			}
+			return profile, nil
+		}
 		if engine != model.ImportTypeMasterDNS && engine != model.ImportTypeCottenDNS {
-			return model.ConnectionProfile{}, fmt.Errorf("DNS scanner requires a MasterDNS, CottenDNS or Soar connection profile")
+			return model.ConnectionProfile{}, fmt.Errorf("DNS scanner requires a MasterDNS, CottenDNS, Soar or DNSTT connection profile")
 		}
 		return profile, nil
 	}
